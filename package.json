@@ -1,0 +1,14 @@
+{
+  "name": "linkedin-scrapper",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "login": "node login.js",
+    "search": "node search.js"
+  },
+  "dependencies": {
+    "dotenv": "^18.0.10",
+    "playwright": "^1.65.2"
+  }
+}
