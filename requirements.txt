@@ -1,0 +1,9 @@
+# Python dependencies for the Flask backend and Playwright scraper.
+Flask>=3.1,<4
+Flask-Cors>=5,<6
+Flask-SQLAlchemy>=3.1,<4
+google-genai>=1.0,<2
+psycopg[binary]>=3.2,<4
+python-dotenv>=1,<2
+requests>=2.32,<3
+playwright>=1.52,<2
