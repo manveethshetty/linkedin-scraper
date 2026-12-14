@@ -170,6 +170,42 @@ def experience_from_text(text):
     return round(total_months / 12, 1), ranges[0][0]
 
 
+def parse_experience_entry(text, parent_company=None):
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines or len(text) > 2500:
+        return None
+
+    dated_line = None
+    for index, line in enumerate(lines):
+        start_date, end_date = parse_range(line)
+        if start_date and end_date:
+            dated_line = index, start_date, end_date
+            break
+    if dated_line is None:
+        return None
+    date_index, start_date, end_date = dated_line
+    role = re.split(r"\s*[·•]\s*", lines[0], maxsplit=1)[0].strip()
+    if not role:
+        return None
+
+    company = parent_company
+    if not company and date_index > 1:
+        company = re.split(r"\s*[·•]\s*", lines[1], maxsplit=1)[0].strip()
+    if not company:
+        return None
+
+    duration_match = re.search(r"\d+\s*(?:yr|year|yrs|years)[^\n]*", text, re.I)
+    description = "\n".join(lines[date_index + 1:]) or None
+    return {
+        "company": company,
+        "role": role,
+        "start_date": start_date,
+        "end_date": end_date,
+        "duration": duration_match.group(0).strip() if duration_match else None,
+        "description": description,
+    }
+
+
 def collect_profile(page, person):
     profile_url = person["url"]
     page.goto(profile_url, wait_until="domcontentloaded", timeout=30000)
@@ -222,39 +258,23 @@ def collect_profile(page, person):
     items = page.locator("main li, section li")
     for index in range(items.count()):
         item = items.nth(index)
+        if item.locator("li").count():
+            continue
         try:
             text = item.text_content(timeout=1000)
         except Exception:
             continue
-        lines = [line.strip() for line in text.splitlines() if line.strip()]
-        if len(lines) < 2 or len(text) > 2500:
-            continue
-
-        date_line = next(
-            (
-                line for line in lines
-                if re.search(
-                    r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|\d{4}).*(Present|\d{4})",
-                    line,
-                    re.I,
-                )
-            ),
-            None,
-        )
-        start_date, end_date = parse_range(date_line or "")
-        duration_match = re.search(
-            r"\d+\s*(?:yr|year|yrs|years)[^\n]*",
-            text,
-            re.I,
-        )
-        history.append({
-            "company": lines[1],
-            "role": lines[0],
-            "start_date": start_date,
-            "end_date": end_date,
-            "duration": duration_match.group(0).strip() if duration_match else None,
-            "description": "\n".join(lines[2:]) if len(lines) > 2 else None,
-        })
+        parent = item.locator("xpath=ancestor::li[1]")
+        parent_company = None
+        if parent.count():
+            parent_lines = [
+                line.strip() for line in parent.first.text_content(timeout=1000).splitlines()
+                if line.strip()
+            ]
+            parent_company = parent_lines[0] if parent_lines else None
+        entry = parse_experience_entry(text, parent_company)
+        if entry:
+            history.append(entry)
 
     skills_url = profile_url.rstrip("/") + "/details/skills/"
     open_detail_page(page, skills_url)
@@ -278,8 +298,8 @@ def collect_profile(page, person):
         "about": about,
         "source_url": person["url"],
         "consent_source": person.get("consent_source", "LinkedIn search result"),
-        "current_company": current_company or person.get("current"),
-        "current_role": current_role or person.get("headline"),
+        "current_company": current_company or (history[0]["company"] if history else None) or person.get("current"),
+        "current_role": (history[0]["role"] if history else None) or current_role or person.get("headline"),
         "total_experience_years": experience_years,
         "work_location": location or person.get("location"),
         "employment_history": history,

@@ -91,6 +91,14 @@ def main_profile(index, role, location):
 
 def experience_page(index, role):
     dates = "Jan 2020 - Jan 2024" if index % 2 else "Jan 2025 - Jan 2026"
+    if index % 10 == 5:
+        return f"""<!doctype html><html><body><main>
+          <p>OFFLINE DEMO — synthetic candidate data</p>
+          <ul><li>Demo Company\nJan 2020 - Jan 2024
+            <ul><li>Senior {escape(role)}\nJan 2022 - Jan 2024\nLed dashboards.</li>
+                <li>{escape(role)}\nJan 2020 - Jan 2022\nBuilt dashboards.</li></ul>
+          </li></ul>
+        </main></body></html>"""
     return f"""<!doctype html><html><body><main>
       <p>OFFLINE DEMO — synthetic candidate data</p>
       <ul><li>{escape(role)}\nDemo Company\n{dates}\n
@@ -210,10 +218,13 @@ def run_demo(criteria=None, *, visible=False, full_pace=False):
     assert len(profile_requests) == 50
     assert all("Full About" in candidate["about"] for candidate in candidates)
     assert all(candidate["employment_history"] for candidate in candidates)
+    assert all(candidate["employment_history"][0]["company"] == "Demo Company" for candidate in candidates)
     assert all(
-        candidate["employment_history"][0]["role"] == role
-        and candidate["employment_history"][0]["company"] == "Demo Company"
-        for candidate in candidates
+        len(candidate["employment_history"]) == 2
+        and [entry["role"] for entry in candidate["employment_history"]]
+        == [f"Senior {role}", role]
+        and all(entry["company"] == "Demo Company" for entry in candidate["employment_history"])
+        for candidate in candidates if int(candidate["url"].rsplit("-", 1)[1]) % 10 == 5
     )
     assert all(candidate["skills"] == ["Python", "SQL", "Data Analysis"] for candidate in candidates)
     if not full_pace:

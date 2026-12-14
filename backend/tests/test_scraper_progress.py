@@ -14,6 +14,26 @@ import search
 
 
 class ScraperProgressTests(unittest.TestCase):
+    def test_experience_entry_keeps_role_dates_and_company(self):
+        entry = search.parse_experience_entry(
+            "Data Analyst\nDemo Company · Full-time\nJan 2020 - Jan 2024\nBuilt dashboards."
+        )
+        self.assertEqual(entry["role"], "Data Analyst")
+        self.assertEqual(entry["company"], "Demo Company")
+        self.assertEqual(entry["start_date"], "2020-01")
+        self.assertEqual(entry["end_date"], "2024-01")
+        self.assertEqual(entry["description"], "Built dashboards.")
+
+    def test_grouped_experience_uses_parent_company(self):
+        entry = search.parse_experience_entry(
+            "Senior Data Analyst\nJan 2022 - Jan 2024\nLed dashboards.",
+            parent_company="Demo Company",
+        )
+        self.assertEqual(entry["role"], "Senior Data Analyst")
+        self.assertEqual(entry["company"], "Demo Company")
+        self.assertEqual(entry["start_date"], "2022-01")
+        self.assertEqual(entry["end_date"], "2024-01")
+
     def test_saves_candidate_outputs_and_progress_incrementally(self):
         candidate = {
             "name": "Example Candidate",
