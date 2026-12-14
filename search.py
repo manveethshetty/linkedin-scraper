@@ -53,7 +53,7 @@ def pause_for_detail_action():
 
 def expand_about(page):
     button = page.locator('main section:has(#about) button:visible').filter(
-        has_text=re.compile(r"^\s*see more\b", re.I)
+        has_text=re.compile(r"see more", re.I)
     ).first
     if button.count():
         button.click()
