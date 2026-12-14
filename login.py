@@ -27,7 +27,10 @@ def body_text(page):
 
 def is_feed(page):
     url = page.url.lower()
-    return "/feed" in url or "/mynetwork" in url or "/in/" in url
+    return any(
+        marker in url
+        for marker in ("/feed", "/mynetwork", "/in/")
+    )
 
 
 def is_phone_verification(page):
