@@ -35,6 +35,10 @@ export default function CandidateDetails() {
   }
   if (!candidate) return <p className="loading-state">Loading candidate…</p>;
 
+  const timeline = candidate.timeline_json?.length
+    ? candidate.timeline_json
+    : candidate.employment_history;
+
   return (
     <section className="details-page">
       <Link className="back-link" to="/">← Back to search</Link>
@@ -69,9 +73,9 @@ export default function CandidateDetails() {
 
           <section className="panel detail-section">
             <h2>Employment history</h2>
-            {candidate.employment_history.length ? (
+            {timeline.length ? (
               <ol className="timeline">
-                {candidate.employment_history.map((job, index) => (
+                {timeline.map((job, index) => (
                   <li className="timeline-item" key={`${job.company}-${job.role}-${index}`}>
                     <span className="timeline-dot" aria-hidden="true" />
                     <div className="timeline-content">
@@ -100,6 +104,14 @@ export default function CandidateDetails() {
               <div><dt>Current company</dt><dd><DisplayValue>{candidate.current_company}</DisplayValue></dd></div>
               <div><dt>Location</dt><dd><DisplayValue>{candidate.work_location}</DisplayValue></dd></div>
               <div>
+                <dt>Skills</dt>
+                <dd>
+                  {candidate.skills?.length
+                    ? candidate.skills.join(', ')
+                    : 'Not provided'}
+                </dd>
+              </div>
+              <div>
                 <dt>Total experience</dt>
                 <dd>
                   {candidate.total_experience_years == null
@@ -113,12 +125,18 @@ export default function CandidateDetails() {
                 Open source profile ↗
               </a>
             )}
+            {candidate.consent_source && (
+              <p className="timeline-dates">Source: {candidate.consent_source}</p>
+            )}
           </section>
 
           <section className="panel detail-section">
             <h2>AI assessment</h2>
+            {candidate.ai_score != null && (
+              <p className="timeline-dates">AI role score: {candidate.ai_score}/100</p>
+            )}
             <p className="preserve-lines">
-              <DisplayValue>{candidate.summary}</DisplayValue>
+              <DisplayValue>{candidate.ai_summary || candidate.summary}</DisplayValue>
             </p>
             <h3 className="assessment-heading">Strengths</h3>
             {candidate.strengths.length ? (

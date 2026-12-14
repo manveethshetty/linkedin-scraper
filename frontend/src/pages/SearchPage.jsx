@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { apiRequest } from '../api.js';
+import { submitSearch } from '../api.js';
 
 export default function SearchPage() {
   const navigate = useNavigate();
@@ -15,13 +15,10 @@ export default function SearchPage() {
     setLoading(true);
     setError('');
     try {
-      const result = await apiRequest('/api/search', {
-        method: 'POST',
-        body: JSON.stringify({
-          technical_role: technicalRole.trim(),
-          minimum_experience: Number(minimumExperience),
-          work_location: workLocation,
-        }),
+      const result = await submitSearch({
+        technical_role: technicalRole.trim(),
+        minimum_experience: Number(minimumExperience),
+        work_location: workLocation,
       });
       navigate(`/search/${result.search_id}`);
     } catch (requestError) {

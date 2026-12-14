@@ -9,7 +9,7 @@ class LinkedInScraperError(Exception):
     pass
 
 
-def search_linkedin_candidates(criteria):
+def search_linkedin_candidates(criteria, known_profile_urls):
     project_root = Path(__file__).resolve().parents[3]
     script = project_root / "search.py"
     if not script.exists():
@@ -23,6 +23,7 @@ def search_linkedin_candidates(criteria):
                 sys.executable,
                 str(script),
                 json.dumps(criteria, ensure_ascii=False),
+                json.dumps(known_profile_urls, ensure_ascii=False),
             ],
             cwd=str(project_root),
             env=env,
@@ -58,4 +59,14 @@ def search_linkedin_candidates(criteria):
         raise LinkedInScraperError(
             "LinkedIn Playwright scraper returned no candidate array."
         )
-    return candidates
+    known_profile_urls = payload.get("known_profile_urls", [])
+    if not isinstance(known_profile_urls, list) or not all(
+        isinstance(url, str) for url in known_profile_urls
+    ):
+        raise LinkedInScraperError(
+            "LinkedIn Playwright scraper returned invalid known profile URLs."
+        )
+    return {
+        "candidates": candidates,
+        "known_profile_urls": known_profile_urls,
+    }

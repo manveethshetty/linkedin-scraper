@@ -1,5 +1,6 @@
 import csv
 import json
+import os
 import re
 import sys
 from datetime import date
@@ -10,7 +11,6 @@ from login import (
     is_captcha,
     is_phone_verification,
     login,
-    pause,
     wait_for_manual_verification,
 )
 
@@ -20,21 +20,17 @@ DEFAULT_CRITERIA = {
     "work_location": "Mangaluru",
 }
 OUTPUT_DIR = Path(__file__).resolve().parent / "output"
+DAILY_PROFILE_LIMIT = 50
 CSV_FIELDS = (
-    "name",
-    "headline",
-    "location",
-    "current",
-    "experienceYears",
-    "workingSince",
-    "url",
-    "about",
-    "source_url",
-    "current_company",
-    "current_role",
-    "total_experience_years",
-    "work_location",
-    "employment_history",
+    "Name",
+    "Headline",
+    "Location",
+    "Profile_URL",
+    "About",
+    "Current_Company",
+    "Current_Role",
+    "Full_Experience_Chain",
+    "All_Skills",
 )
 
 
@@ -59,7 +55,7 @@ def safe_text(page, selectors):
         locator = page.locator(selector).first
         if locator.count():
             try:
-                text = locator.inner_text(timeout=1500).strip()
+                text = locator.text_content(timeout=1500).strip()
                 if text:
                     return text
             except Exception:
@@ -145,7 +141,7 @@ def experience_from_text(text):
 def collect_profile(page, person):
     profile_url = person["url"]
     page.goto(profile_url, wait_until="domcontentloaded", timeout=30000)
-    pause(page, 1200, 2200)
+    page.locator("main").first.wait_for(state="visible", timeout=15000)
     if is_phone_verification(page):
         raise RuntimeError(
             "LinkedIn requested phone verification while scraping a profile."
@@ -169,10 +165,12 @@ def collect_profile(page, person):
         "main section:has(#experience) div.t-14.t-normal",
         "main section:has(#experience) span.t-14.t-normal",
     ))
+    name = safe_text(page, ("main h1",))
+    headline = current_role
 
     experience_url = profile_url.rstrip("/") + "/details/experience/"
     page.goto(experience_url, wait_until="domcontentloaded", timeout=30000)
-    pause(page, 1300, 2300)
+    page.locator("main").first.wait_for(state="visible", timeout=15000)
     if is_phone_verification(page):
         raise RuntimeError(
             "LinkedIn requested phone verification while reading employment history."
@@ -183,9 +181,9 @@ def collect_profile(page, person):
     history = []
     main = page.locator("main").first
     text = (
-        main.inner_text(timeout=3000)
+        main.text_content(timeout=3000)
         if main.count()
-        else page.locator("body").inner_text(timeout=3000)
+        else page.locator("body").text_content(timeout=3000)
     )
     experience_years, working_since = experience_from_text(text)
 
@@ -193,7 +191,7 @@ def collect_profile(page, person):
     for index in range(items.count()):
         item = items.nth(index)
         try:
-            text = item.inner_text(timeout=1000)
+            text = item.text_content(timeout=1000)
         except Exception:
             continue
         lines = [line.strip() for line in text.splitlines() if line.strip()]
@@ -226,10 +224,28 @@ def collect_profile(page, person):
             "description": "\n".join(lines[2:]) if len(lines) > 2 else None,
         })
 
+    skills_url = profile_url.rstrip("/") + "/details/skills/"
+    page.goto(skills_url, wait_until="domcontentloaded", timeout=30000)
+    if is_phone_verification(page):
+        raise RuntimeError(
+            "LinkedIn requested phone verification while reading skills."
+        )
+    if is_captcha(page):
+        page = wait_for_manual_verification(page.context, page)
+    skills = page.locator("main li").evaluate_all(
+        """items => items.map(item => (item.textContent || '')
+          .split('\\n').map(value => value.trim()).filter(Boolean)[0])
+          .filter(Boolean)"""
+    )
+
     return {
         **person,
+        "name": name or person.get("name"),
+        "headline": headline or person.get("headline"),
+        "skills": list(dict.fromkeys(skills)),
         "about": about,
         "source_url": person["url"],
+        "consent_source": person.get("consent_source", "LinkedIn search result"),
         "current_company": current_company or person.get("current"),
         "current_role": current_role or person.get("headline"),
         "total_experience_years": experience_years,
@@ -242,81 +258,271 @@ def collect_profile(page, person):
 
 def apply_location_filter(page, location):
     page.get_by_text("Locations", exact=True).first.click()
-    pause(page, 800, 1500)
     location_input = page.locator(
         'input[placeholder*="location" i]:visible, '
         'input[aria-label*="location" i]:visible'
     ).first
     location_input.wait_for(state="visible", timeout=8000)
     location_input.press_sequentially(location, delay=100)
-    pause(page, 1500, 2500)
     option = page.get_by_role("option").filter(
         has_text=re.compile(re.escape(location[:5]), re.I)
     ).first
     option.wait_for(state="visible", timeout=8000)
     option.click()
-    pause(page, 800, 1500)
     page.get_by_text("Show results", exact=True).last.click()
     page.wait_for_url(re.compile(r"geoUrn="), timeout=15000)
-    pause(page, 2000, 3500)
+    page.locator('[role="listitem"]').first.wait_for(
+        state="visible",
+        timeout=15000,
+    )
 
 
 def scrape_result_cards(page):
-    for _ in range(6):
-        page.mouse.wheel(0, 900)
-        pause(page, 400, 800)
-
-    people = []
     items = page.locator('[role="listitem"]')
-    for index in range(items.count()):
-        item = items.nth(index)
-        link = item.locator('a[href*="/in/"]').first
-        if not link.count():
-            continue
-        href = link.get_attribute("href")
-        if not href:
-            continue
-        profile_url = normalize_source_url(
-            href if href.startswith("http") else "https://www.linkedin.com" + href
-        )
-        lines = [
-            line.strip()
-            for line in item.inner_text().splitlines()
-            if line.strip()
-        ]
-        lines = [
-            line for line in lines
-            if not re.match(r"^(?:•|Connect|Follow|Message|Pending)$", line, re.I)
-        ]
-        current = next(
-            (line for line in lines if re.match(r"^(Current|Past):", line)),
-            "",
-        )
-        rest = [
-            line for line in lines
-            if line != current and not re.search(r"followers$", line, re.I)
-        ]
-        name = rest[0] if rest else link.inner_text().strip()
-        if not name:
-            continue
-        people.append({
-            "name": name,
-            "headline": rest[1] if len(rest) > 1 else "",
-            "location": rest[2] if len(rest) > 2 else "",
-            "current": current,
-            "url": profile_url,
-            "source_url": profile_url,
-        })
-    return people
+    items.first.wait_for(state="visible", timeout=15000)
+    return items.evaluate_all(
+        """items => items.flatMap(item => {
+          const link = item.querySelector('a[href*="/in/"]');
+          if (!link || !link.href) return [];
+          const url = link.href.split('?')[0].replace(/\\/$/, '');
+          const text = selector => {
+            const element = item.querySelector(selector);
+            return element ? (element.textContent || '').trim() : '';
+          };
+          const name = text('.entity-result__title-text') ||
+            text('a[href*="/in/"] span[aria-hidden="true"]') ||
+            (link.getAttribute('aria-label') || '').trim();
+          if (!name) return [];
+          return [{
+            name,
+            headline: text('.entity-result__primary-subtitle'),
+            location: text('.entity-result__secondary-subtitle'),
+            current: text('.entity-result__simple-insight-text'),
+            url,
+            source_url: url
+          }];
+        })"""
+    )
 
 
-def search_candidates(page, criteria):
+def output_paths(criteria):
+    role_slug = re.sub(
+        r"[^a-z0-9]+",
+        "-",
+        criteria["technical_role"].strip().lower(),
+    ).strip("-")
+    location_slug = re.sub(
+        r"[^a-z0-9]+",
+        "-",
+        criteria["work_location"].strip().lower(),
+    ).strip("-")
+    return {
+        "all_csv": OUTPUT_DIR / f"{role_slug}-{location_slug}-all.csv",
+        "matches_csv": OUTPUT_DIR / (
+            f"{role_slug}-{location_slug}-"
+            f"{criteria['minimum_experience']:g}yrs.csv"
+        ),
+        "json": OUTPUT_DIR / f"{role_slug}-{location_slug}.json",
+        "progress": OUTPUT_DIR / f"{role_slug}-{location_slug}-progress.json",
+        "daily": OUTPUT_DIR / "scrape-daily-limit.json",
+        "daily_csv": OUTPUT_DIR / f"candidate-backup-{date.today().isoformat()}.csv",
+    }
+
+
+def read_json_file(path):
+    if not path.exists():
+        return None
+    with path.open(encoding="utf-8") as json_file:
+        return json.load(json_file)
+
+
+def atomic_write_json(path, payload):
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    temporary_path = path.with_suffix(path.suffix + ".tmp")
+    with temporary_path.open("w", encoding="utf-8") as json_file:
+        json.dump(payload, json_file, ensure_ascii=False, indent=2)
+        json_file.flush()
+    temporary_path.replace(path)
+
+
+def load_daily_state(path):
+    today = date.today().isoformat()
+    saved = read_json_file(path)
+    if saved is None or saved.get("date") != today:
+        return {"date": today, "visited_urls": []}
+    urls = saved.get("visited_urls")
+    if not isinstance(urls, list) or not all(isinstance(url, str) for url in urls):
+        raise ValueError(f"Invalid daily profile state in {path}")
+    exported_urls = saved.get("exported_urls", [])
+    if not isinstance(exported_urls, list) or not all(
+        isinstance(url, str) for url in exported_urls
+    ):
+        raise ValueError(f"Invalid daily CSV state in {path}")
+    return {
+        "date": today,
+        "visited_urls": list(dict.fromkeys(urls)),
+        "exported_urls": list(dict.fromkeys(exported_urls)),
+    }
+
+
+def load_progress(path, criteria):
+    saved = read_json_file(path)
+    if saved is None or saved.get("criteria") != criteria:
+        return {
+            "date": date.today().isoformat(),
+            "criteria": criteria,
+            "attempted_urls": [],
+            "completed_urls": [],
+            "candidates": [],
+            "known_profile_urls": [],
+        }
+
+    candidates = saved.get("candidates")
+    completed_urls = saved.get("completed_urls")
+    attempted_urls = saved.get("attempted_urls", [])
+    known_profile_urls = saved.get("known_profile_urls", [])
+    if (
+        not isinstance(candidates, list)
+        or not all(isinstance(item, dict) for item in candidates)
+        or not isinstance(completed_urls, list)
+        or not all(isinstance(url, str) for url in completed_urls)
+        or not isinstance(attempted_urls, list)
+        or not all(isinstance(url, str) for url in attempted_urls)
+        or not isinstance(known_profile_urls, list)
+        or not all(isinstance(url, str) for url in known_profile_urls)
+    ):
+        raise ValueError(f"Invalid candidate progress state in {path}")
+
+    if saved.get("date") != date.today().isoformat():
+        attempted_urls = []
+    return {
+        "date": date.today().isoformat(),
+        "criteria": criteria,
+        "attempted_urls": list(dict.fromkeys(attempted_urls)),
+        "completed_urls": list(dict.fromkeys(completed_urls)),
+        "known_profile_urls": list(dict.fromkeys(known_profile_urls)),
+        "candidates": candidates,
+    }
+
+
+def write_candidates_csv(candidates, path):
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    temporary_path = path.with_suffix(path.suffix + ".tmp")
+    with temporary_path.open("w", newline="", encoding="utf-8-sig") as csv_file:
+        writer = csv.DictWriter(csv_file, fieldnames=CSV_FIELDS)
+        writer.writeheader()
+        for candidate in candidates:
+            writer.writerow(candidate_csv_row(candidate))
+        csv_file.flush()
+    temporary_path.replace(path)
+
+
+def candidate_csv_row(candidate):
+    history = candidate.get("employment_history", [])
+    skills = candidate.get("skills", [])
+    if not isinstance(skills, list):
+        skills = [skills] if skills else []
+    return {
+        "Name": candidate.get("name", ""),
+        "Headline": candidate.get("headline") or candidate.get("current_role", ""),
+        "Location": candidate.get("location") or candidate.get("work_location", ""),
+        "Profile_URL": (
+            candidate.get("source_url") or candidate.get("url", "")
+        ),
+        "About": candidate.get("about", ""),
+        "Current_Company": candidate.get("current_company", ""),
+        "Current_Role": candidate.get("current_role", ""),
+        "Full_Experience_Chain": json.dumps(history, ensure_ascii=False),
+        "All_Skills": "; ".join(
+            str(skill).strip() for skill in skills if str(skill).strip()
+        ),
+    }
+
+
+def append_daily_backup(candidates, path, exported_urls):
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    existing_urls = set(exported_urls)
+    if path.exists():
+        with path.open(newline="", encoding="utf-8-sig") as csv_file:
+            existing_urls.update(
+                row.get("Profile_URL", "")
+                for row in csv.DictReader(csv_file)
+                if row.get("Profile_URL")
+            )
+
+    pending = [
+        candidate
+        for candidate in candidates
+        if (candidate.get("source_url") or candidate.get("url"))
+        not in existing_urls
+    ]
+    if not pending:
+        return existing_urls
+
+    write_header = not path.exists() or path.stat().st_size == 0
+    with path.open("a", newline="", encoding="utf-8") as csv_file:
+        writer = csv.DictWriter(csv_file, fieldnames=CSV_FIELDS)
+        if write_header:
+            writer.writeheader()
+        for candidate in pending:
+            writer.writerow(candidate_csv_row(candidate))
+            profile_url = candidate.get("source_url") or candidate.get("url")
+            if profile_url:
+                existing_urls.add(profile_url)
+        csv_file.flush()
+        os.fsync(csv_file.fileno())
+    return existing_urls
+
+
+def save_progress(progress, daily_state, paths):
+    candidates = progress["candidates"]
+    daily_urls = set(daily_state.get("visited_urls", []))
+    daily_candidates = [
+        candidate
+        for candidate in candidates
+        if (candidate.get("source_url") or candidate.get("url")) in daily_urls
+    ]
+    minimum_experience = progress["criteria"]["minimum_experience"]
+    matching_candidates = [
+        candidate
+        for candidate in candidates
+        if candidate.get("total_experience_years") is not None
+        and candidate["total_experience_years"] >= minimum_experience
+    ]
+
+    atomic_write_json(paths["progress"], progress)
+    atomic_write_json(
+        paths["json"],
+        {"all": candidates, "matches": matching_candidates},
+    )
+    write_candidates_csv(candidates, paths["all_csv"])
+    write_candidates_csv(matching_candidates, paths["matches_csv"])
+    daily_state["exported_urls"] = sorted(
+        append_daily_backup(
+            daily_candidates,
+            paths["daily_csv"],
+            daily_state.get("exported_urls", []),
+        )
+    )
+    atomic_write_json(paths["daily"], daily_state)
+
+
+def search_candidates(
+    page, criteria, progress, daily_state, paths, known_profile_urls=None
+):
     role = criteria["technical_role"]
     selected_location = criteria["work_location"]
     locations = (
         ["Mangaluru", "Udupi"] if selected_location == "Both" else [selected_location]
     )
     people_by_url = {}
+
+    if len(daily_state["visited_urls"]) >= DAILY_PROFILE_LIMIT:
+        print(
+            f"Daily profile limit ({DAILY_PROFILE_LIMIT}) already reached.",
+            file=sys.stderr,
+        )
+        return progress["candidates"]
 
     for location in locations:
         print(f"Searching {role} in {location}...", file=sys.stderr)
@@ -325,7 +531,6 @@ def search_candidates(page, criteria):
             f"?keywords={quote(role)}&origin=GLOBAL_SEARCH_HEADER"
         )
         page.goto(search_url, wait_until="domcontentloaded", timeout=30000)
-        pause(page, 1800, 2600)
         page.bring_to_front()
         if is_phone_verification(page):
             raise RuntimeError(
@@ -353,7 +558,6 @@ def search_candidates(page, criteria):
                     wait_until="domcontentloaded",
                     timeout=30000,
                 )
-                pause(page, 1800, 2600)
                 if is_phone_verification(page):
                     raise RuntimeError(
                         "LinkedIn requested phone verification while paging search results."
@@ -373,45 +577,76 @@ def search_candidates(page, criteria):
             if not results or len(people_by_url) == before:
                 break
 
-    candidates = []
-    people = list(people_by_url.values())[:50]
+    people = list(people_by_url.values())
+    daily_urls = set(daily_state["visited_urls"])
+    attempted_urls = set(progress["attempted_urls"])
+    completed_urls = set(progress["completed_urls"])
+    known_urls = {
+        normalize_source_url(url) for url in (known_profile_urls or [])
+    }
+    progress["known_profile_urls"] = []
+
     for index, person in enumerate(people, start=1):
+        profile_url = person["url"]
+        if normalize_source_url(profile_url) in known_urls:
+            progress["known_profile_urls"].append(
+                normalize_source_url(profile_url)
+            )
+            print(f"Skipping profile already stored in PostgreSQL: {profile_url}", file=sys.stderr)
+            continue
+        if profile_url in completed_urls or profile_url in attempted_urls:
+            continue
+        if profile_url in daily_urls:
+            print(f"Daily cap already counted this profile: {profile_url}", file=sys.stderr)
+            continue
+        if len(daily_urls) >= DAILY_PROFILE_LIMIT:
+            print(
+                f"Daily profile limit ({DAILY_PROFILE_LIMIT}) reached; "
+                "remaining profiles will wait until tomorrow.",
+                file=sys.stderr,
+            )
+            break
+
+        daily_state["visited_urls"].append(profile_url)
+        daily_urls.add(profile_url)
+        progress["attempted_urls"].append(profile_url)
+        atomic_write_json(paths["daily"], daily_state)
+        atomic_write_json(paths["progress"], progress)
+
         try:
             candidate = collect_profile(page, person)
-            candidates.append(candidate)
+            existing_index = next(
+                (
+                    candidate_index
+                    for candidate_index, existing in enumerate(progress["candidates"])
+                    if existing.get("url") == profile_url
+                ),
+                None,
+            )
+            if existing_index is None:
+                progress["candidates"].append(candidate)
+            else:
+                progress["candidates"][existing_index] = candidate
+            progress["completed_urls"].append(profile_url)
             experience = candidate["total_experience_years"]
             print(
                 f"[{index}/{len(people)}] {person['name']} — "
                 f"{experience if experience is not None else '?'} yrs",
                 file=sys.stderr,
             )
+            save_progress(progress, daily_state, paths)
         except RuntimeError as error:
             print(str(error), file=sys.stderr)
-    return candidates
-
-
-def write_candidates_csv(candidates, path):
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    with path.open("w", newline="", encoding="utf-8-sig") as csv_file:
-        writer = csv.DictWriter(csv_file, fieldnames=CSV_FIELDS)
-        writer.writeheader()
-        for candidate in candidates:
-            row = {
-                field: candidate.get(field)
-                for field in CSV_FIELDS
-                if field != "employment_history"
-            }
-            row["employment_history"] = json.dumps(
-                candidate.get("employment_history", []),
-                ensure_ascii=False,
-            )
-            writer.writerow(row)
+            save_progress(progress, daily_state, paths)
+    return progress["candidates"]
 
 
 def main():
-    if len(sys.argv) > 2:
-        raise SystemExit("Pass no arguments for the default search or one JSON criteria argument.")
-    if len(sys.argv) == 2:
+    if len(sys.argv) > 3:
+        raise SystemExit(
+            "Pass optional JSON criteria and known profile URLs as arguments."
+        )
+    if len(sys.argv) >= 2:
         try:
             criteria = json.loads(sys.argv[1])
         except json.JSONDecodeError as error:
@@ -419,9 +654,43 @@ def main():
     else:
         criteria = DEFAULT_CRITERIA.copy()
 
-    session = login()
+    known_profile_urls = []
+    if len(sys.argv) == 3:
+        try:
+            known_profile_urls = json.loads(sys.argv[2])
+        except json.JSONDecodeError as error:
+            raise SystemExit(f"Invalid known profile URL list: {error}")
+        if not isinstance(known_profile_urls, list) or not all(
+            isinstance(url, str) for url in known_profile_urls
+        ):
+            raise SystemExit("Known profile URLs must be a JSON string array.")
+
+    paths = output_paths(criteria)
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    progress = load_progress(paths["progress"], criteria)
+    daily_state = load_daily_state(paths["daily"])
+    save_progress(progress, daily_state, paths)
+
+    session = None
     try:
-        candidates = search_candidates(session["page"], criteria)
+        if len(daily_state["visited_urls"]) < DAILY_PROFILE_LIMIT:
+            session = login()
+            candidates = search_candidates(
+                session["page"],
+                criteria,
+                progress,
+                daily_state,
+                paths,
+                known_profile_urls,
+            )
+        else:
+            print(
+                f"Daily profile limit ({DAILY_PROFILE_LIMIT}) reached; "
+                "returning saved progress.",
+                file=sys.stderr,
+            )
+            candidates = progress["candidates"]
+
         minimum_experience = criteria["minimum_experience"]
         matching_candidates = [
             candidate
@@ -429,43 +698,30 @@ def main():
             if candidate["total_experience_years"] is not None
             and candidate["total_experience_years"] >= minimum_experience
         ]
-
-        role_slug = re.sub(
-            r"[^a-z0-9]+",
-            "-",
-            criteria["technical_role"].strip().lower(),
-        ).strip("-")
-        location_slug = re.sub(
-            r"[^a-z0-9]+",
-            "-",
-            criteria["work_location"].strip().lower(),
-        ).strip("-")
-        all_path = OUTPUT_DIR / f"{role_slug}-{location_slug}-all.csv"
-        matches_path = OUTPUT_DIR / (
-            f"{role_slug}-{location_slug}-{minimum_experience:g}yrs.csv"
+        save_progress(progress, daily_state, paths)
+        print(
+            f"Saved {len(candidates)} candidates to "
+            f"{paths['all_csv']} and {paths['json']}",
+            file=sys.stderr,
         )
-        write_candidates_csv(candidates, all_path)
-        write_candidates_csv(matching_candidates, matches_path)
-        json_path = OUTPUT_DIR / f"{role_slug}-{location_slug}.json"
-        with json_path.open("w", encoding="utf-8") as json_file:
-            json.dump(
-                {"all": candidates, "matches": matching_candidates},
-                json_file,
+        print(
+            f"Saved {len(matching_candidates)} matching candidates to "
+            f"{paths['matches_csv']}",
+            file=sys.stderr,
+        )
+        print(
+            json.dumps(
+                {
+                    "candidates": candidates,
+                    "known_profile_urls": progress.get("known_profile_urls", []),
+                },
                 ensure_ascii=False,
-                indent=2,
             )
-        print(
-            f"Saved {len(candidates)} candidates to {all_path} and {json_path}",
-            file=sys.stderr,
         )
-        print(
-            f"Saved {len(matching_candidates)} matching candidates to {matches_path}",
-            file=sys.stderr,
-        )
-        print(json.dumps({"candidates": candidates}, ensure_ascii=False))
     finally:
-        session["browser"].close()
-        session["playwright"].stop()
+        if session is not None:
+            session["browser"].close()
+            session["playwright"].stop()
 
 
 if __name__ == "__main__":

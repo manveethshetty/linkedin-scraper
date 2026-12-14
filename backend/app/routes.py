@@ -7,6 +7,7 @@ from .extensions import db
 from .models import Candidate, Search, SearchCandidate
 from .services.candidate_source import CandidateSourceError
 from .services.gemini import GeminiServiceError
+from .services.privacy import remove_candidate_artifacts
 from .services.search import (
     CandidateDataError,
     execute_saved_search,
@@ -22,6 +23,16 @@ def _error(message, status):
     return jsonify({"error": message}), status
 
 
+def _authorize_internal_request():
+    expected_token = os.getenv("INTERNAL_API_TOKEN", "")
+    provided_token = request.headers.get("Authorization", "")
+    if not expected_token:
+        return _error("INTERNAL_API_TOKEN is not configured.", 503)
+    if not hmac.compare_digest(provided_token, f"Bearer {expected_token}"):
+        return _error("Unauthorized.", 401)
+    return None
+
+
 def _search_results(search):
     results = SearchCandidate.query.filter_by(search_id=search.id).all()
     results.sort(key=lambda result: result.final_score, reverse=True)
@@ -30,6 +41,18 @@ def _search_results(search):
 
 @api.post("/search")
 def create_search():
+    return _run_search_request()
+
+
+@api.post("/internal/search")
+def internal_search():
+    authorization_error = _authorize_internal_request()
+    if authorization_error:
+        return authorization_error
+    return _run_search_request()
+
+
+def _run_search_request():
     try:
         criteria = validate_criteria(request.get_json(silent=True))
     except ValueError as error:
@@ -100,8 +123,11 @@ def get_candidate(candidate_id):
     details = {
         "candidate_id": candidate.id,
         "name": candidate.name,
+        "headline": candidate.headline,
         "about": candidate.about,
         "source_url": candidate.source_url,
+        "consent_source": candidate.consent_source,
+        "skills": candidate.skills or [],
         "current_company": candidate.current_company,
         "current_role": candidate.current_role,
         "total_experience_years": candidate.total_experience_years,
@@ -118,6 +144,9 @@ def get_candidate(candidate_id):
                 "experience_match": latest_result.experience_match,
                 "location_match": latest_result.location_match,
                 "summary": latest_result.summary,
+                "ai_score": latest_result.ai_score,
+                "ai_summary": latest_result.ai_summary,
+                "timeline_json": latest_result.timeline_json,
                 "strengths": latest_result.strengths,
                 "concerns": latest_result.concerns,
                 "selection_reason": latest_result.selection_reason,
@@ -132,6 +161,9 @@ def get_candidate(candidate_id):
                 "experience_match": None,
                 "location_match": None,
                 "summary": "",
+                "ai_score": None,
+                "ai_summary": "",
+                "timeline_json": [],
                 "strengths": [],
                 "concerns": [],
                 "selection_reason": "",
@@ -143,14 +175,9 @@ def get_candidate(candidate_id):
 
 @api.post("/internal/daily-search")
 def daily_search():
-    expected_token = os.getenv("INTERNAL_API_TOKEN", "")
-    provided_token = request.headers.get("Authorization", "")
-    if not expected_token:
-        return _error("INTERNAL_API_TOKEN is not configured.", 503)
-    if not hmac.compare_digest(
-        provided_token, f"Bearer {expected_token}"
-    ):
-        return _error("Unauthorized.", 401)
+    authorization_error = _authorize_internal_request()
+    if authorization_error:
+        return authorization_error
 
     searches = Search.query.order_by(Search.created_at.asc()).all()
     completed = []
@@ -183,3 +210,24 @@ def daily_search():
         ),
         status,
     )
+
+
+@api.delete("/internal/candidates/<candidate_id>")
+def delete_candidate(candidate_id):
+    authorization_error = _authorize_internal_request()
+    if authorization_error:
+        return authorization_error
+
+    candidate = db.session.get(Candidate, candidate_id)
+    if candidate is None:
+        return _error("Candidate not found.", 404)
+
+    try:
+        remove_candidate_artifacts(candidate.normalized_source_url)
+    except (OSError, ValueError):
+        api.logger.exception("Could not remove generated candidate artifacts.")
+        return _error("Could not remove candidate data from generated files.", 500)
+
+    db.session.delete(candidate)
+    db.session.commit()
+    return jsonify({"deleted": True, "candidate_id": candidate_id})

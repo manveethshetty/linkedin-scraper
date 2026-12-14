@@ -14,8 +14,11 @@ class Candidate(db.Model):
     id = db.Column(db.String(36), primary_key=True, default=lambda: str(uuid4()))
     normalized_source_url = db.Column(db.Text, nullable=False, unique=True)
     name = db.Column(db.String(300), nullable=False)
+    headline = db.Column(db.Text)
     about = db.Column(db.Text)
     source_url = db.Column(db.Text, nullable=False)
+    consent_source = db.Column(db.Text)
+    skills = db.Column(db.JSON, nullable=False, default=list)
     current_company = db.Column(db.String(300))
     current_role = db.Column(db.String(300))
     total_experience_years = db.Column(db.Float)
@@ -77,6 +80,9 @@ class SearchCandidate(db.Model):
     concerns = db.Column(db.JSON, nullable=False, default=list)
     selection_reason = db.Column(db.Text, nullable=False)
     summary = db.Column(db.Text, nullable=False)
+    ai_score = db.Column(db.Integer, nullable=False, default=0)
+    ai_summary = db.Column(db.Text, nullable=False, default="")
+    timeline_json = db.Column(db.JSON, nullable=False, default=list)
     assessed_at = db.Column(
         db.DateTime(timezone=True), nullable=False, default=utc_now
     )

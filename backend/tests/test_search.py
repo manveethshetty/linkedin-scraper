@@ -1,3 +1,4 @@
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -6,6 +7,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app import create_app
+from app.extensions import db
+from app.models import Candidate
 from app.services.search import normalize_source_url, score_candidate
 
 
@@ -110,6 +113,39 @@ class SearchServiceTests(unittest.TestCase):
                     ],
                     "2023-01",
                 )
+
+    def test_internal_candidate_deletion_removes_database_record(self):
+        app = create_app(
+            {
+                "TESTING": True,
+                "SQLALCHEMY_DATABASE_URI": "sqlite://",
+            }
+        )
+        with app.app_context():
+            candidate = Candidate(
+                normalized_source_url="https://www.linkedin.com/in/example",
+                name="Example Candidate",
+                source_url="https://www.linkedin.com/in/example",
+                consent_source="approved source",
+            )
+            db.session.add(candidate)
+            db.session.commit()
+            candidate_id = candidate.id
+
+        with app.test_client() as client:
+            with patch.dict(os.environ, {"INTERNAL_API_TOKEN": "test-token"}):
+                with patch("app.routes.remove_candidate_artifacts") as remove_files:
+                    response = client.delete(
+                        f"/api/internal/candidates/{candidate_id}",
+                        headers={"Authorization": "Bearer test-token"},
+                    )
+
+        self.assertEqual(response.status_code, 200)
+        remove_files.assert_called_once_with(
+            "https://www.linkedin.com/in/example"
+        )
+        with app.app_context():
+            self.assertIsNone(db.session.get(Candidate, candidate_id))
 
 
 if __name__ == "__main__":

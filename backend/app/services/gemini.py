@@ -3,10 +3,45 @@ import os
 
 from google import genai
 from google.genai import types
+from jsonschema import ValidationError, validate
 
 
 class GeminiServiceError(Exception):
     pass
+
+
+ASSESSMENT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "score": {"type": "integer", "minimum": 0, "maximum": 100},
+        "ai_summary": {"type": "string"},
+        "timeline_json": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "company": {"type": ["string", "null"]},
+                    "role": {"type": ["string", "null"]},
+                    "start_date": {"type": ["string", "null"]},
+                    "end_date": {"type": ["string", "null"]},
+                    "duration": {"type": ["string", "null"]},
+                    "description": {"type": ["string", "null"]},
+                },
+                "required": [
+                    "company",
+                    "role",
+                    "start_date",
+                    "end_date",
+                    "duration",
+                    "description",
+                ],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["score", "ai_summary", "timeline_json"],
+    "additionalProperties": False,
+}
 
 
 def assess_role_match(technical_role, candidate):
@@ -15,23 +50,22 @@ def assess_role_match(technical_role, candidate):
         raise GeminiServiceError("Set GEMINI_API_KEY in the project .env file.")
 
     supplied_candidate_data = {
-        "name": candidate["name"],
         "about": candidate["about"],
+        "headline": candidate.get("headline"),
         "current_role": candidate["current_role"],
         "current_company": candidate["current_company"],
         "total_experience_years": candidate["total_experience_years"],
         "work_location": candidate["work_location"],
+        "skills": candidate.get("skills", []),
         "employment_history": candidate["employment_history"],
     }
     prompt = (
         "Assess a candidate for the requested technical role using only the "
-        "candidate data below. Do not infer or invent employers, skills, dates, "
-        "achievements, or other facts. If evidence is absent, leave the relevant "
-        "list empty and state uncertainty in concerns. Return only JSON with "
-        "exactly these fields: role_match (integer 0-100), strengths (array of "
-        "strings), concerns (array of strings), selection_reason (short string), "
-        "summary (short string). The score must reflect evidence in current role "
-        "and employment history.\n\n"
+        "candidate data below. Use only evidence present in that data. Do not "
+        "infer or invent employers, skills, dates, achievements, or other facts. "
+        "Return only JSON matching the supplied schema. timeline_json must retain "
+        "the supplied work-history facts and use null for missing values. The "
+        "score must reflect role-relevant evidence.\n\n"
         f"Requested technical role:\n{technical_role}\n\n"
         "Supplied candidate data:\n"
         f"{json.dumps(supplied_candidate_data, ensure_ascii=False)}"
@@ -39,44 +73,41 @@ def assess_role_match(technical_role, candidate):
 
     try:
         client = genai.Client(api_key=api_key)
-        response = client.models.generate_content(
-            model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                temperature=0.1,
-            ),
-        )
-        result = json.loads(response.text or "")
     except Exception as error:
         raise GeminiServiceError(
-            f"Gemini assessment failed ({type(error).__name__})."
+            f"Gemini client initialization failed ({type(error).__name__})."
         ) from error
+    last_validation_error = None
+    for _ in range(2):
+        try:
+            response = client.models.generate_content(
+                model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_json_schema=ASSESSMENT_SCHEMA,
+                    temperature=0.1,
+                ),
+            )
+            result = json.loads(response.text or "")
+            validate(instance=result, schema=ASSESSMENT_SCHEMA)
+            return {
+                "score": result["score"],
+                "role_match": result["score"],
+                "ai_summary": result["ai_summary"],
+                "summary": result["ai_summary"],
+                "timeline_json": result["timeline_json"],
+                "strengths": [],
+                "concerns": [],
+                "selection_reason": "",
+            }
+        except (json.JSONDecodeError, ValidationError, TypeError) as error:
+            last_validation_error = error
+        except Exception as error:
+            raise GeminiServiceError(
+                f"Gemini assessment failed ({type(error).__name__})."
+            ) from error
 
-    if not isinstance(result, dict):
-        raise GeminiServiceError("Gemini returned an invalid assessment object.")
-
-    role_match = result.get("role_match")
-    if (
-        isinstance(role_match, bool)
-        or not isinstance(role_match, (int, float))
-        or not 0 <= role_match <= 100
-    ):
-        raise GeminiServiceError("Gemini returned an invalid role_match score.")
-
-    normalized = {"role_match": round(role_match)}
-    for key in ("strengths", "concerns"):
-        value = result.get(key)
-        if not isinstance(value, list) or not all(
-            isinstance(item, str) for item in value
-        ):
-            raise GeminiServiceError(f"Gemini returned invalid {key}.")
-        normalized[key] = value
-
-    for key in ("selection_reason", "summary"):
-        value = result.get(key)
-        if not isinstance(value, str):
-            raise GeminiServiceError(f"Gemini returned invalid {key}.")
-        normalized[key] = value
-
-    return normalized
+    raise GeminiServiceError(
+        "Gemini returned invalid assessment JSON after 2 attempts."
+    ) from last_validation_error

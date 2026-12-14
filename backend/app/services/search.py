@@ -130,19 +130,29 @@ def normalize_candidate(record):
             }
         )
 
+    current_role = _optional_text(record.get("current_role"))
     return {
         "name": name.strip(),
+        "headline": _optional_text(record.get("headline")) or current_role,
         "about": _optional_text(record.get("about")),
         "source_url": source_url.strip(),
+        "consent_source": _optional_text(record.get("consent_source")),
+        "skills": _string_list(record.get("skills", []), "skills"),
         "normalized_source_url": normalized_url,
         "current_company": _optional_text(record.get("current_company")),
-        "current_role": _optional_text(record.get("current_role")),
+        "current_role": current_role,
         "total_experience_years": (
             float(experience) if experience is not None else None
         ),
         "work_location": _optional_text(record.get("work_location")),
         "employment_history": normalized_history,
     }
+
+
+def _string_list(value, field):
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise CandidateDataError(f"{field} must be an array of strings.")
+    return list(dict.fromkeys(item.strip() for item in value if item.strip()))
 
 
 def _optional_text(value):
@@ -236,11 +246,66 @@ def execute_saved_search(search):
         "work_location": search.work_location,
     }
 
-    supplied_records = search_candidates(criteria)
+    existing_candidates = (
+        Candidate.query.join(SearchCandidate)
+        .filter(SearchCandidate.search_id == search.id)
+        .all()
+    )
+    known_profile_urls = [
+        profile_url
+        for (profile_url,) in Candidate.query.with_entities(
+            Candidate.normalized_source_url
+        ).all()
+    ]
+    source_result = search_candidates(criteria, known_profile_urls)
+    if isinstance(source_result, dict):
+        supplied_records = source_result.get("candidates", [])
+        discovered_known_urls = source_result.get("known_profile_urls", [])
+    else:
+        supplied_records = source_result
+        discovered_known_urls = []
+    if not isinstance(supplied_records, list) or not all(
+        isinstance(record, dict) for record in supplied_records
+    ):
+        raise CandidateDataError("Candidate source returned an invalid record list.")
+    if not isinstance(discovered_known_urls, list) or not all(
+        isinstance(url, str) for url in discovered_known_urls
+    ):
+        raise CandidateDataError("Candidate source returned invalid known profile URLs.")
+
     candidates_by_url = {}
     for record in supplied_records:
         candidate_data = normalize_candidate(record)
         candidates_by_url[candidate_data["normalized_source_url"]] = candidate_data
+
+    discovered_urls = {
+        normalize_source_url(url) for url in discovered_known_urls
+    }
+    known_candidates = Candidate.query.filter(
+        Candidate.normalized_source_url.in_(discovered_urls)
+    ).all() if discovered_urls else []
+    candidates_to_reuse = {
+        candidate.id: candidate
+        for candidate in [*known_candidates, *existing_candidates]
+    }
+    for candidate in candidates_to_reuse.values():
+        candidates_by_url.setdefault(
+            candidate.normalized_source_url,
+            {
+                "name": candidate.name,
+                "headline": candidate.headline,
+                "about": candidate.about,
+                "source_url": candidate.source_url,
+                "consent_source": candidate.consent_source,
+                "skills": candidate.skills or [],
+                "normalized_source_url": candidate.normalized_source_url,
+                "current_company": candidate.current_company,
+                "current_role": candidate.current_role,
+                "total_experience_years": candidate.total_experience_years,
+                "work_location": candidate.work_location,
+                "employment_history": candidate.employment_history or [],
+            },
+        )
 
     updated_candidates = []
     for candidate_data in candidates_by_url.values():
@@ -273,7 +338,9 @@ def execute_saved_search(search):
             key: getattr(candidate, key)
             for key in (
                 "name",
+                "headline",
                 "about",
+                "skills",
                 "current_role",
                 "current_company",
                 "total_experience_years",
@@ -292,6 +359,11 @@ def execute_saved_search(search):
                 concerns=assessment["concerns"],
                 selection_reason=assessment["selection_reason"],
                 summary=assessment["summary"],
+                ai_score=assessment.get("score", assessment["role_match"]),
+                ai_summary=assessment.get("ai_summary", assessment["summary"]),
+                timeline_json=assessment.get(
+                    "timeline_json", candidate.employment_history or []
+                ),
                 assessed_at=datetime.now(timezone.utc),
             )
         )
@@ -311,8 +383,11 @@ def serialize_result(result):
     return {
         "candidate_id": candidate.id,
         "name": candidate.name,
+        "headline": candidate.headline,
         "about": candidate.about,
         "source_url": candidate.source_url,
+        "consent_source": candidate.consent_source,
+        "skills": candidate.skills,
         "current_company": candidate.current_company,
         "current_role": candidate.current_role,
         "total_experience_years": candidate.total_experience_years,
@@ -328,4 +403,7 @@ def serialize_result(result):
         "concerns": result.concerns,
         "selection_reason": result.selection_reason,
         "summary": result.summary,
+        "ai_score": result.ai_score,
+        "ai_summary": result.ai_summary,
+        "timeline_json": result.timeline_json,
     }
