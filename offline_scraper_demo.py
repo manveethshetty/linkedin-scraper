@@ -5,10 +5,13 @@ Outputs are saved in a new, ignored output/offline-demo-* directory.
 """
 
 import contextlib
+import argparse
 import csv
 import io
 import json
 import re
+import sys
+import time
 from datetime import datetime
 from html import escape
 from pathlib import Path
@@ -33,7 +36,7 @@ def profile_url(index):
     return f"https://www.linkedin.com/in/offline-demo-{index:03d}"
 
 
-def search_page(page_number):
+def search_page(page_number, role, location):
     first = (page_number - 1) * RESULTS_PER_PAGE + 1
     last = min(page_number * RESULTS_PER_PAGE, PROFILE_COUNT)
     cards = "".join(
@@ -41,8 +44,8 @@ def search_page(page_number):
         f'<a href="{profile_url(index)}"><span aria-hidden="true">'
         f'{person_name(index)}</span></a>'
         f'<div class="entity-result__title-text">{person_name(index)}</div>'
-        f'<div class="entity-result__primary-subtitle">Data Analyst</div>'
-        f'<div class="entity-result__secondary-subtitle">Mangaluru</div>'
+        f'<div class="entity-result__primary-subtitle">{escape(role)}</div>'
+        f'<div class="entity-result__secondary-subtitle">{escape(location)}</div>'
         f'<div class="entity-result__simple-insight-text">Demo Company</div>'
         f'</div>'
         for index in range(first, last + 1)
@@ -50,16 +53,18 @@ def search_page(page_number):
     return f"""<!doctype html><html><body>
       <button type="button">Locations</button>
       <input placeholder="Add a location" aria-label="location">
-      <div role="option">Mangaluru</div>
+      <div role="option" onclick="document.getElementById('mock-location').value = 'Mangaluru'">Mangaluru</div>
+      <div role="option" onclick="document.getElementById('mock-location').value = 'Udupi'">Udupi</div>
       <form action="https://www.linkedin.com/search/results/people/" method="get">
-        <input type="hidden" name="geoUrn" value="mock-mangaluru">
+        <input id="mock-location" type="hidden" name="geoUrn" value="{escape(location)}">
         <button type="submit">Show results</button>
       </form>
+      <p>OFFLINE DEMO — synthetic candidate data</p>
       <main>{cards}</main>
     </body></html>"""
 
 
-def main_profile(index):
+def main_profile(index, role, location):
     name = escape(person_name(index))
     about = escape(
         f"Full About for {person_name(index)}: Python and SQL analytics.",
@@ -67,8 +72,9 @@ def main_profile(index):
     )
     return f"""<!doctype html><html><body><main>
       <h1>{name}</h1>
-      <div class="text-body-medium break-words">Data Analyst</div>
-      <div class="text-body-small inline t-black--light break-words">Mangaluru</div>
+      <p>OFFLINE DEMO — synthetic candidate data</p>
+      <div class="text-body-medium break-words">{escape(role)}</div>
+      <div class="text-body-small inline t-black--light break-words">{escape(location)}</div>
       <section><span id="about"></span>
         <div class="display-flex full-width">
           <span id="about-text">Short About</span>
@@ -83,30 +89,41 @@ def main_profile(index):
     </main></body></html>"""
 
 
-def experience_page(index):
+def experience_page(index, role):
     dates = "Jan 2020 - Jan 2024" if index % 2 else "Jan 2025 - Jan 2026"
     return f"""<!doctype html><html><body><main>
-      <ul><li>Data Analyst\nDemo Company\n{dates}\n
+      <p>OFFLINE DEMO — synthetic candidate data</p>
+      <ul><li>{escape(role)}\nDemo Company\n{dates}\n
         Built reporting dashboards with SQL.</li></ul>
     </main></body></html>"""
 
 
 def skills_page(index):
     return """<!doctype html><html><body><main><ul>
+      <p>OFFLINE DEMO — synthetic candidate data</p>
       <li>Python</li><li>SQL</li><li>Data Analysis</li>
     </ul></main></body></html>"""
 
 
-def run_demo():
+def run_demo(criteria=None, *, visible=False, full_pace=False):
+    criteria = criteria or search.DEFAULT_CRITERIA.copy()
+    role = criteria["technical_role"]
+    selected_location = criteria["work_location"]
     output_dir = PROJECT_ROOT / "output" / (
         "offline-demo-" + datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     )
     output_dir.mkdir(parents=True)
     requested_urls = []
     waits = []
+    real_sleep = time.sleep
+
+    def demo_sleep(seconds):
+        waits.append(seconds)
+        if visible:
+            real_sleep(min(seconds * 0.05, 2.5))
 
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True)
+        browser = playwright.chromium.launch(headless=not visible, slow_mo=50 if visible else 0)
         context = browser.new_context()
 
         def respond(route):
@@ -118,7 +135,10 @@ def run_demo():
                 raise AssertionError(f"Unexpected external request: {url}")
             if parts.path == "/search/results/people/":
                 page_number = int(parse_qs(parts.query).get("page", ["1"])[0])
-                body = search_page(page_number)
+                location = parse_qs(parts.query).get("geoUrn", [selected_location])[0]
+                if location == "Both":
+                    location = "Mangaluru"
+                body = search_page(page_number, role, location)
             else:
                 match = re.fullmatch(
                     r"/in/offline-demo-(\d{3})(?:/details/(experience|skills)/)?",
@@ -129,10 +149,11 @@ def run_demo():
                     raise AssertionError(f"Unexpected mock path: {url}")
                 index = int(match.group(1))
                 section = match.group(2)
+                location = selected_location if selected_location != "Both" else "Mangaluru"
                 body = (
-                    experience_page(index) if section == "experience" else
+                    experience_page(index, role) if section == "experience" else
                     skills_page(index) if section == "skills" else
-                    main_profile(index)
+                    main_profile(index, role, location)
                 )
             route.fulfill(status=200, content_type="text/html", body=body)
 
@@ -140,15 +161,19 @@ def run_demo():
         page = context.new_page()
         fake_session = {"browser": browser, "page": page, "playwright": playwright}
         stdout = io.StringIO()
-        stderr = io.StringIO()
+        sleep_patch = (
+            patch.object(search.time, "sleep", side_effect=demo_sleep)
+            if not full_pace else contextlib.nullcontext()
+        )
         try:
             with patch.object(search, "OUTPUT_DIR", output_dir), patch.object(
                 search, "login", return_value=fake_session
+            ), sleep_patch, patch.object(
+                search.sys, "argv", ["search.py", json.dumps(criteria)]
             ), patch.object(
-                search.time, "sleep", side_effect=lambda seconds: waits.append(seconds)
-            ), patch.object(
-                search.sys, "argv", ["search.py"]
-            ), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                search, "DEFAULT_CRITERIA", criteria
+            ), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(sys.__stdout__):
+                paths = search.output_paths(criteria)
                 search.main()
         finally:
             if browser.is_connected():
@@ -156,17 +181,19 @@ def run_demo():
 
     payload = json.loads(stdout.getvalue())
     candidates = payload["candidates"]
-    state = json.loads((output_dir / "scrape-daily-limit.json").read_text(encoding="utf-8"))
-    with next(output_dir.glob("candidate-backup-*.csv")).open(
+    state = json.loads(paths["daily"].read_text(encoding="utf-8"))
+    with paths["daily_csv"].open(
         newline="", encoding="utf-8"
     ) as backup_file:
         backup_rows = list(csv.DictReader(backup_file))
-    with next(output_dir.glob("*-2yrs.csv")).open(
+    with paths["matches_csv"].open(
         newline="", encoding="utf-8-sig"
     ) as matches_file:
         matching_rows = list(csv.DictReader(matches_file))
-    saved_results = json.loads(
-        (output_dir / "data-analyst-mangaluru.json").read_text(encoding="utf-8")
+    saved_results = json.loads(paths["json"].read_text(encoding="utf-8"))
+    expected_matches = sum(
+        (4 if index % 2 else 1) >= criteria["minimum_experience"]
+        for index in range(1, 51)
     )
 
     profile_requests = [
@@ -177,26 +204,46 @@ def run_demo():
     assert len(state["visited_urls"]) == 50
     assert state["mid_run_break_taken"] is True
     assert len(backup_rows) == 50
-    assert len(matching_rows) == 25
+    assert len(matching_rows) == expected_matches
     assert len(saved_results["all"]) == 50
-    assert len(saved_results["matches"]) == 25
+    assert len(saved_results["matches"]) == expected_matches
     assert len(profile_requests) == 50
     assert all("Full About" in candidate["about"] for candidate in candidates)
     assert all(candidate["employment_history"] for candidate in candidates)
     assert all(
-        candidate["employment_history"][0]["role"] == "Data Analyst"
+        candidate["employment_history"][0]["role"] == role
         and candidate["employment_history"][0]["company"] == "Demo Company"
         for candidate in candidates
     )
     assert all(candidate["skills"] == ["Python", "SQL", "Data Analysis"] for candidate in candidates)
-    assert any(30 <= seconds <= 60 for seconds in waits)
-    assert len([seconds for seconds in waits if seconds == 2]) == 49
+    if not full_pace:
+        assert any(30 <= seconds <= 60 for seconds in waits)
+        assert len([seconds for seconds in waits if seconds == 2]) == 49
 
     print(f"PASS: {PROFILE_COUNT} synthetic results, 50 profiles visited and saved")
     print("About, experience, skills, daily cap, break, and output files verified")
-    print("25 of the 50 visited profiles meet the 2-year experience filter")
+    print(f"{expected_matches} of the 50 visited profiles meet the experience filter")
     print(f"Output: {output_dir}")
+    print(f"CSV: {paths['all_csv']}")
+    return output_dir
 
 
 if __name__ == "__main__":
-    run_demo()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--role", default="Data Analyst")
+    parser.add_argument("--location", choices=["Mangaluru", "Udupi", "Both"], default="Mangaluru")
+    parser.add_argument("--experience", type=float, default=2)
+    parser.add_argument("--visible", action="store_true")
+    parser.add_argument("--full-pace", action="store_true")
+    args = parser.parse_args()
+    if not args.role.strip() or args.experience < 0:
+        parser.error("role must be non-empty and experience must be non-negative")
+    run_demo(
+        {
+            "technical_role": args.role.strip(),
+            "work_location": args.location,
+            "minimum_experience": args.experience,
+        },
+        visible=args.visible,
+        full_pace=args.full_pace,
+    )
