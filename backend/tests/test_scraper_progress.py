@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from datetime import date
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT))
@@ -176,6 +176,125 @@ class ScraperProgressTests(unittest.TestCase):
             ["https://www.linkedin.com/in/already-stored"],
         )
         collect_profile.assert_not_called()
+
+    def test_cooldown_only_between_profile_visits(self):
+        class FakePage:
+            url = ""
+
+            def goto(self, url, **kwargs):
+                self.url = url
+
+            def bring_to_front(self):
+                return None
+
+        people = [
+            {"name": f"Person {index}", "url": f"https://www.linkedin.com/in/person-{index}"}
+            for index in range(2)
+        ]
+        progress = {"candidates": [], "attempted_urls": [], "completed_urls": []}
+        daily_state = {"visited_urls": []}
+        criteria = {
+            "technical_role": "Data Analyst",
+            "minimum_experience": 2,
+            "work_location": "Mangaluru",
+        }
+
+        with patch.object(search, "apply_location_filter"), patch.object(
+            search, "scrape_result_cards", side_effect=[people, []]
+        ), patch.object(
+            search, "collect_profile",
+            side_effect=lambda page, person: {**person, "total_experience_years": 3},
+        ) as collect_profile, patch.object(
+            search, "profile_cooldown_seconds", return_value=10.5
+        ), patch.object(search.time, "sleep") as sleep, patch.object(
+            search, "atomic_write_json"
+        ), patch.object(search, "save_progress"):
+            search.search_candidates(
+                FakePage(), criteria, progress, daily_state, {"daily": None, "progress": None}
+            )
+
+        self.assertEqual(collect_profile.call_count, 2)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [8.5, 2])
+        self.assertEqual(len(daily_state["visited_urls"]), 2)
+
+    def test_about_see_more_click_waits(self):
+        page = MagicMock()
+        button = page.locator.return_value.filter.return_value.first
+        button.count.return_value = 1
+
+        with patch.object(search, "pause_for_detail_action") as pause:
+            search.expand_about(page)
+
+        self.assertIn("section:has(#about)", page.locator.call_args.args[0])
+        button.click.assert_called_once_with()
+        pause.assert_called_once_with()
+
+    def test_detail_page_waits_before_navigation(self):
+        page = MagicMock()
+        url = "https://www.linkedin.com/in/example/details/experience/"
+        events = []
+        page.goto.side_effect = lambda *args, **kwargs: events.append("goto")
+
+        with patch.object(
+            search, "pause_for_detail_action", side_effect=lambda: events.append("pause")
+        ):
+            search.open_detail_page(page, url)
+
+        self.assertEqual(events, ["pause", "goto"])
+        page.goto.assert_called_once_with(
+            url, wait_until="domcontentloaded", timeout=30000
+        )
+
+    def test_mid_run_break_happens_once_before_profile_25(self):
+        class FakePage:
+            url = ""
+
+            def goto(self, url, **kwargs):
+                self.url = url
+
+            def bring_to_front(self):
+                return None
+
+        person = {"name": "Person 25", "url": "https://www.linkedin.com/in/person-25"}
+        progress = {"candidates": [], "attempted_urls": [], "completed_urls": []}
+        daily_state = {
+            "visited_urls": [
+                f"https://www.linkedin.com/in/person-{index}"
+                for index in range(1, 25)
+            ],
+            "mid_run_break_taken": False,
+        }
+        criteria = {
+            "technical_role": "Data Analyst",
+            "minimum_experience": 2,
+            "work_location": "Mangaluru",
+        }
+
+        with patch.object(search, "apply_location_filter"), patch.object(
+            search, "scrape_result_cards", side_effect=[[person], []]
+        ), patch.object(
+            search, "collect_profile",
+            return_value={**person, "total_experience_years": 3},
+        ), patch.object(search.random, "uniform", return_value=45), patch.object(
+            search.time, "sleep"
+        ) as sleep, patch.object(search, "atomic_write_json"), patch.object(
+            search, "save_progress"
+        ):
+            search.search_candidates(
+                FakePage(), criteria, progress, daily_state, {"daily": None, "progress": None}
+            )
+
+        sleep.assert_called_once_with(45)
+        self.assertTrue(daily_state["mid_run_break_taken"])
+        self.assertEqual(len(daily_state["visited_urls"]), 25)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "daily.json"
+            path.write_text(
+                json.dumps({"date": date.today().isoformat(), **daily_state}),
+                encoding="utf-8",
+            )
+            self.assertTrue(search.load_daily_state(path)["mid_run_break_taken"])
 
 
 if __name__ == "__main__":

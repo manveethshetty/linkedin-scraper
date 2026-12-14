@@ -1,8 +1,10 @@
 import csv
 import json
 import os
+import random
 import re
 import sys
+import time
 from datetime import date
 from pathlib import Path
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
@@ -21,6 +23,7 @@ DEFAULT_CRITERIA = {
 }
 OUTPUT_DIR = Path(__file__).resolve().parent / "output"
 DAILY_PROFILE_LIMIT = 50
+MID_RUN_BREAK_AFTER = 24
 CSV_FIELDS = (
     "Name",
     "Headline",
@@ -32,6 +35,35 @@ CSV_FIELDS = (
     "Full_Experience_Chain",
     "All_Skills",
 )
+
+
+def profile_cooldown_seconds():
+    """Pause between distinct profile visits, with occasional longer reads."""
+    draw = random.random()
+    if draw < 0.20:
+        return random.uniform(10, 11)
+    if draw < 0.85:
+        return random.uniform(11, 13)
+    return random.uniform(16, 18)
+
+
+def pause_for_detail_action():
+    time.sleep(random.uniform(2, 4))
+
+
+def expand_about(page):
+    button = page.locator('main section:has(#about) button:visible').filter(
+        has_text=re.compile(r"^\s*see more\b", re.I)
+    ).first
+    if button.count():
+        button.click()
+        pause_for_detail_action()
+
+
+def open_detail_page(page, url):
+    pause_for_detail_action()
+    page.goto(url, wait_until="domcontentloaded", timeout=30000)
+    page.locator("main").first.wait_for(state="visible", timeout=15000)
 
 
 def normalize_source_url(source_url):
@@ -148,6 +180,7 @@ def collect_profile(page, person):
         )
     if is_captcha(page):
         page = wait_for_manual_verification(page.context, page)
+    expand_about(page)
 
     about = safe_text(page, (
         'section:has(#about) div.display-flex.full-width',
@@ -169,8 +202,7 @@ def collect_profile(page, person):
     headline = current_role
 
     experience_url = profile_url.rstrip("/") + "/details/experience/"
-    page.goto(experience_url, wait_until="domcontentloaded", timeout=30000)
-    page.locator("main").first.wait_for(state="visible", timeout=15000)
+    open_detail_page(page, experience_url)
     if is_phone_verification(page):
         raise RuntimeError(
             "LinkedIn requested phone verification while reading employment history."
@@ -225,7 +257,7 @@ def collect_profile(page, person):
         })
 
     skills_url = profile_url.rstrip("/") + "/details/skills/"
-    page.goto(skills_url, wait_until="domcontentloaded", timeout=30000)
+    open_detail_page(page, skills_url)
     if is_phone_verification(page):
         raise RuntimeError(
             "LinkedIn requested phone verification while reading skills."
@@ -349,7 +381,7 @@ def load_daily_state(path):
     today = date.today().isoformat()
     saved = read_json_file(path)
     if saved is None or saved.get("date") != today:
-        return {"date": today, "visited_urls": []}
+        return {"date": today, "visited_urls": [], "mid_run_break_taken": False}
     urls = saved.get("visited_urls")
     if not isinstance(urls, list) or not all(isinstance(url, str) for url in urls):
         raise ValueError(f"Invalid daily profile state in {path}")
@@ -358,10 +390,14 @@ def load_daily_state(path):
         isinstance(url, str) for url in exported_urls
     ):
         raise ValueError(f"Invalid daily CSV state in {path}")
+    mid_run_break_taken = saved.get("mid_run_break_taken", False)
+    if not isinstance(mid_run_break_taken, bool):
+        raise ValueError(f"Invalid daily break state in {path}")
     return {
         "date": today,
         "visited_urls": list(dict.fromkeys(urls)),
         "exported_urls": list(dict.fromkeys(exported_urls)),
+        "mid_run_break_taken": mid_run_break_taken,
     }
 
 
@@ -586,6 +622,7 @@ def search_candidates(
     }
     progress["known_profile_urls"] = []
 
+    visited_this_run = False
     for index, person in enumerate(people, start=1):
         profile_url = person["url"]
         if normalize_source_url(profile_url) in known_urls:
@@ -607,11 +644,31 @@ def search_candidates(
             )
             break
 
+        if (
+            len(daily_urls) >= MID_RUN_BREAK_AFTER
+            and not daily_state.get("mid_run_break_taken", False)
+        ):
+            daily_state["mid_run_break_taken"] = True
+            atomic_write_json(paths["daily"], daily_state)
+            break_seconds = random.uniform(30, 60)
+            print(
+                f"Taking a {break_seconds:.0f}-second break after "
+                f"{MID_RUN_BREAK_AFTER} profiles.",
+                file=sys.stderr,
+            )
+            time.sleep(break_seconds)
+
         daily_state["visited_urls"].append(profile_url)
         daily_urls.add(profile_url)
         progress["attempted_urls"].append(profile_url)
         atomic_write_json(paths["daily"], daily_state)
         atomic_write_json(paths["progress"], progress)
+
+        if visited_this_run:
+            cooldown = profile_cooldown_seconds()
+            time.sleep(cooldown - 2)
+            time.sleep(2)
+        visited_this_run = True
 
         try:
             candidate = collect_profile(page, person)
