@@ -74,7 +74,7 @@ export default function SearchPage() {
 
         {error && <p className="form-error" role="alert">{error}</p>}
         <button className="primary-button search-button" type="submit" disabled={loading}>
-          {loading ? 'Searching…' : 'Search candidates'}
+          {loading ? 'Starting search…' : 'Search candidates'}
           {!loading && <span aria-hidden="true">→</span>}
         </button>
       </form>

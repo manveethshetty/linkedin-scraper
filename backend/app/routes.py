@@ -1,17 +1,20 @@
 import hmac
 import os
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, current_app, jsonify, request
 
 from .extensions import db
-from .models import Candidate, Search, SearchCandidate
-from .services.candidate_source import CandidateSourceError
-from .services.gemini import GeminiServiceError
+from .models import BlockedProfile, Candidate, Search, SearchCandidate, SearchRun
 from .services.privacy import remove_candidate_artifacts
+from .services.runs import (
+    enqueue_search_run,
+    latest_run,
+    serialize_run,
+    verification_pending,
+)
 from .services.search import (
-    CandidateDataError,
-    execute_saved_search,
     get_or_create_search,
+    profile_url_hash,
     serialize_result,
     validate_criteria,
 )
@@ -52,6 +55,14 @@ def internal_search():
     return _run_search_request()
 
 
+def _criteria(search):
+    return {
+        "technical_role": search.technical_role,
+        "minimum_experience": search.minimum_experience,
+        "work_location": search.work_location,
+    }
+
+
 def _run_search_request():
     try:
         criteria = validate_criteria(request.get_json(silent=True))
@@ -60,32 +71,25 @@ def _run_search_request():
 
     try:
         search = get_or_create_search(criteria)
-        results = execute_saved_search(search)
-    except CandidateSourceError as error:
-        db.session.rollback()
-        return _error(str(error), 502)
-    except GeminiServiceError as error:
-        db.session.rollback()
-        return _error(str(error), 502)
-    except CandidateDataError as error:
-        db.session.rollback()
-        return _error(str(error), 502)
+        run, _ = enqueue_search_run(current_app._get_current_object(), search)
     except Exception:
         db.session.rollback()
-        api.logger.exception("Candidate search failed.")
-        return _error("Candidate search failed due to a server error.", 500)
+        api.logger.exception("Could not start the candidate search.")
+        return _error("Could not start the candidate search.", 500)
 
-    return jsonify(
-        {
-            "search_id": search.id,
-            "criteria": criteria,
-            "candidates": [
-                serialize_result(result)
-                for result in sorted(
-                    results, key=lambda item: item.final_score, reverse=True
-                )
-            ],
-        }
+    # The scrape runs in the background; clients poll
+    # GET /api/search/<search_id>/candidates for the run status.
+    status_code = 202 if run.status in SearchRun.ACTIVE_STATUSES else 200
+    return (
+        jsonify(
+            {
+                "search_id": search.id,
+                "criteria": criteria,
+                "run": serialize_run(run),
+                "candidates": _search_results(search),
+            }
+        ),
+        status_code,
     )
 
 
@@ -97,11 +101,8 @@ def get_search_candidates(search_id):
     return jsonify(
         {
             "search_id": search.id,
-            "criteria": {
-                "technical_role": search.technical_role,
-                "minimum_experience": search.minimum_experience,
-                "work_location": search.work_location,
-            },
+            "criteria": _criteria(search),
+            "run": serialize_run(latest_run(search.id)),
             "candidates": _search_results(search),
         }
     )
@@ -179,36 +180,25 @@ def daily_search():
     if authorization_error:
         return authorization_error
 
-    searches = Search.query.order_by(Search.created_at.asc()).all()
-    completed = []
-    failures = []
+    if verification_pending():
+        # Unattended runs wait until a person has cleared the LinkedIn check
+        # and started a search from the frontend.
+        return _error(
+            "LinkedIn verification is required. Complete it, then start a search "
+            "from the frontend; daily searches resume after that.",
+            409,
+        )
 
-    for search in searches:
-        try:
-            results = execute_saved_search(search)
-            completed.append(
-                {"search_id": search.id, "candidate_count": len(results)}
-            )
-        except (CandidateSourceError, GeminiServiceError, CandidateDataError) as error:
-            db.session.rollback()
-            failures.append({"search_id": search.id, "error": str(error)})
-        except Exception:
-            db.session.rollback()
-            api.logger.exception("Daily search failed for %s.", search.id)
-            failures.append(
-                {"search_id": search.id, "error": "Internal search error."}
-            )
+    app = current_app._get_current_object()
+    queued, already_active = [], []
+    for search in Search.query.order_by(Search.created_at.asc()).all():
+        run, created = enqueue_search_run(app, search)
+        entry = {"search_id": search.id, "run": serialize_run(run)}
+        (queued if created else already_active).append(entry)
 
-    status = 502 if failures else 200
     return (
-        jsonify(
-            {
-                "completed": completed,
-                "failures": failures,
-                "processed_searches": len(completed) + len(failures),
-            }
-        ),
-        status,
+        jsonify({"queued": queued, "already_active": already_active}),
+        202,
     )
 
 
@@ -228,6 +218,9 @@ def delete_candidate(candidate_id):
         api.logger.exception("Could not remove generated candidate artifacts.")
         return _error("Could not remove candidate data from generated files.", 500)
 
+    url_hash = profile_url_hash(candidate.normalized_source_url)
+    if db.session.get(BlockedProfile, url_hash) is None:
+        db.session.add(BlockedProfile(url_hash=url_hash))
     db.session.delete(candidate)
     db.session.commit()
     return jsonify({"deleted": True, "candidate_id": candidate_id})

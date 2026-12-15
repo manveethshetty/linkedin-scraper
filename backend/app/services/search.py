@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from urllib.parse import urlsplit, urlunsplit
 
 from ..extensions import db
-from ..models import Candidate, Search, SearchCandidate
+from ..models import BlockedProfile, Candidate, Search, SearchCandidate
 from .candidate_source import search_candidates
 from .gemini import assess_role_match
 
@@ -86,6 +86,24 @@ def normalize_source_url(source_url):
 
     scheme = "https" if is_linkedin else parsed.scheme.lower()
     return urlunsplit((scheme, netloc, path, "", ""))
+
+
+def profile_url_hash(profile_url):
+    """SHA-256 of the normalized URL; search.py computes the same value."""
+    return hashlib.sha256(
+        normalize_source_url(profile_url).encode("utf-8")
+    ).hexdigest()
+
+
+def assessment_fingerprint(technical_role, candidate_payload):
+    return hashlib.sha256(
+        json.dumps(
+            {"technical_role": technical_role, "candidate": candidate_payload},
+            sort_keys=True,
+            ensure_ascii=False,
+            default=str,
+        ).encode("utf-8")
+    ).hexdigest()
 
 
 def normalize_candidate(record):
@@ -239,7 +257,7 @@ def get_or_create_search(criteria):
     return search
 
 
-def execute_saved_search(search):
+def execute_saved_search(search, on_progress=None):
     criteria = {
         "technical_role": search.technical_role,
         "minimum_experience": search.minimum_experience,
@@ -257,7 +275,17 @@ def execute_saved_search(search):
             Candidate.normalized_source_url
         ).all()
     ]
-    source_result = search_candidates(criteria, known_profile_urls)
+    blocked_hashes = {
+        url_hash for (url_hash,) in BlockedProfile.query.with_entities(
+            BlockedProfile.url_hash
+        ).all()
+    }
+    source_result = search_candidates(
+        criteria,
+        known_profile_urls,
+        sorted(blocked_hashes),
+        on_progress=on_progress,
+    )
     if isinstance(source_result, dict):
         supplied_records = source_result.get("candidates", [])
         discovered_known_urls = source_result.get("known_profile_urls", [])
@@ -276,6 +304,8 @@ def execute_saved_search(search):
     candidates_by_url = {}
     for record in supplied_records:
         candidate_data = normalize_candidate(record)
+        if profile_url_hash(candidate_data["normalized_source_url"]) in blocked_hashes:
+            continue
         candidates_by_url[candidate_data["normalized_source_url"]] = candidate_data
 
     discovered_urls = {
@@ -332,8 +362,13 @@ def execute_saved_search(search):
 
     db.session.commit()
 
+    existing_results = {
+        result.candidate_id: result
+        for result in SearchCandidate.query.filter_by(search_id=search.id).all()
+    }
     results = []
-    for candidate, candidate_data in updated_candidates:
+    total = len(updated_candidates)
+    for position, (candidate, candidate_data) in enumerate(updated_candidates, start=1):
         candidate_payload = {
             key: getattr(candidate, key)
             for key in (
@@ -348,30 +383,43 @@ def execute_saved_search(search):
                 "employment_history",
             )
         }
+        # name is shown to the recruiter but never affects the assessment.
+        assessed_payload = {
+            key: value for key, value in candidate_payload.items() if key != "name"
+        }
+        fingerprint = assessment_fingerprint(
+            criteria["technical_role"], assessed_payload
+        )
+        result = existing_results.get(candidate.id)
+        if result is not None and result.input_fingerprint == fingerprint:
+            results.append(result)
+            continue
+
+        if on_progress:
+            on_progress(f"Assessing candidate {position} of {total} with Gemini")
         assessment = assess_role_match(criteria["technical_role"], candidate_payload)
         scores = score_candidate(candidate_data, criteria, assessment)
-        results.append(
-            SearchCandidate(
-                search_id=search.id,
-                candidate_id=candidate.id,
-                **scores,
-                strengths=assessment["strengths"],
-                concerns=assessment["concerns"],
-                selection_reason=assessment["selection_reason"],
-                summary=assessment["summary"],
-                ai_score=assessment.get("score", assessment["role_match"]),
-                ai_summary=assessment.get("ai_summary", assessment["summary"]),
-                timeline_json=assessment.get(
-                    "timeline_json", candidate.employment_history or []
-                ),
-                assessed_at=datetime.now(timezone.utc),
-            )
+        if result is None:
+            result = SearchCandidate(search_id=search.id, candidate_id=candidate.id)
+            db.session.add(result)
+        for key, value in scores.items():
+            setattr(result, key, value)
+        result.strengths = assessment["strengths"]
+        result.concerns = assessment["concerns"]
+        result.selection_reason = assessment["selection_reason"]
+        result.summary = assessment["summary"]
+        result.ai_score = assessment.get("score", assessment["role_match"])
+        result.ai_summary = assessment.get("ai_summary", assessment["summary"])
+        result.timeline_json = assessment.get(
+            "timeline_json", candidate.employment_history or []
         )
+        result.input_fingerprint = fingerprint
+        result.assessed_at = datetime.now(timezone.utc)
+        # Commit each assessment so a Gemini failure later in the run keeps
+        # the work already done; the next run skips these candidates.
+        db.session.commit()
+        results.append(result)
 
-    SearchCandidate.query.filter_by(search_id=search.id).delete(
-        synchronize_session=False
-    )
-    db.session.add_all(results)
     search.last_run_at = datetime.now(timezone.utc)
     db.session.commit()
 

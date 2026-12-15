@@ -4,6 +4,7 @@ import re
 import sys
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 from playwright.sync_api import sync_playwright
@@ -12,6 +13,39 @@ from playwright.sync_api import sync_playwright
 PROJECT_ROOT = Path(__file__).resolve().parent
 STATE_FILE = PROJECT_ROOT / "auth" / "state.json"
 load_dotenv(PROJECT_ROOT / ".env")
+
+# Pages whose body text is member-written content (profiles, search results,
+# feed). Scanning their text for "captcha" or "verify your phone" gives false
+# positives, so only structural challenge markers are checked there.
+CONTENT_PATH_PREFIXES = ("/in/", "/search/results/", "/feed")
+CAPTCHA_FRAME_SELECTOR = (
+    'iframe[src*="recaptcha" i], iframe[title*="recaptcha" i], '
+    'iframe[src*="captcha" i], iframe[title*="captcha" i]'
+)
+
+
+class VerificationRequired(Exception):
+    """LinkedIn asked for a check that a person must complete by hand.
+
+    The scraper stops completely when this is raised; it never continues to
+    the next profile or search.
+    """
+
+    def __init__(self, reason, message):
+        super().__init__(message)
+        self.reason = reason
+
+
+PHONE_VERIFICATION_MESSAGE = (
+    "LinkedIn asked for phone verification. The scraper stopped without "
+    "submitting anything. Sign in to LinkedIn yourself in a normal browser, "
+    "complete the verification, run `python login.py`, then start the search again."
+)
+CAPTCHA_TIMEOUT_MESSAGE = (
+    "LinkedIn showed a CAPTCHA that was not completed within 20 minutes. "
+    "Run `python login.py`, complete the check in the browser window, then "
+    "start the search again."
+)
 
 
 def pause(page, minimum=400, maximum=1200):
@@ -33,7 +67,24 @@ def is_feed(page):
     )
 
 
+def on_content_page(page):
+    try:
+        path = urlsplit(page.url).path.lower()
+    except ValueError:
+        return False
+    return path.startswith(CONTENT_PATH_PREFIXES)
+
+
+def _count(page, selector):
+    try:
+        return page.locator(selector).count()
+    except Exception:
+        return 0
+
+
 def is_phone_verification(page):
+    if on_content_page(page):
+        return _count(page, '[role="dialog"] input[type="tel"]:visible') > 0
     text = body_text(page)
     patterns = (
         r"verify (?:your )?(?:mobile|phone)",
@@ -46,14 +97,14 @@ def is_phone_verification(page):
 
 
 def is_captcha(page):
+    if on_content_page(page):
+        visible_frames = ", ".join(
+            f"{selector.strip()}:visible"
+            for selector in CAPTCHA_FRAME_SELECTOR.split(",")
+        )
+        return _count(page, visible_frames) > 0
     text = body_text(page)
-    try:
-        frame_count = page.locator(
-            'iframe[src*="recaptcha" i], iframe[title*="recaptcha" i], '
-            'iframe[src*="captcha" i], iframe[title*="captcha" i]'
-        ).count()
-    except Exception:
-        frame_count = 0
+    frame_count = _count(page, CAPTCHA_FRAME_SELECTOR)
     return frame_count > 0 or bool(
         re.search(r"\bcaptcha\b|i['’]?m not a robot|quick security check", text)
     )
@@ -67,36 +118,30 @@ def type_like_human(locator, text):
 
 
 def wait_for_manual_verification(context, page, timeout_ms=20 * 60 * 1000):
+    """Wait for a person to solve a CAPTCHA in the visible browser.
+
+    Phone verification is never waited on: it raises VerificationRequired at
+    once so the run stops without touching the form.
+    """
     deadline = time.monotonic() + (timeout_ms / 1000)
+    announced = False
     while time.monotonic() < deadline:
-        for open_page in context.pages:
-            if open_page.is_closed():
-                continue
-            if open_page is not page:
-                continue
-
-            if is_phone_verification(page):
-                page.context.browser.close()
-                raise RuntimeError(
-                    "LinkedIn requested phone verification. The browser was closed "
-                    "and no information was submitted."
-                )
-
-            if is_captcha(page):
-                page.bring_to_front()
-                print(
-                    "LinkedIn CAPTCHA detected. Complete manual approval in "
-                    "the browser.",
-                    file=sys.stderr,
-                )
-            else:
-                return page
-
+        if page.is_closed():
+            raise RuntimeError("The browser page was closed during manual verification.")
+        if is_phone_verification(page):
+            raise VerificationRequired("phone", PHONE_VERIFICATION_MESSAGE)
+        if not is_captcha(page):
+            return page
+        if not announced:
+            page.bring_to_front()
+            print(
+                "LinkedIn CAPTCHA detected. Complete manual approval in the browser.",
+                file=sys.stderr,
+            )
+            announced = True
         time.sleep(1)
 
-    raise RuntimeError(
-        "LinkedIn manual verification was not completed within 20 minutes."
-    )
+    raise VerificationRequired("captcha_timeout", CAPTCHA_TIMEOUT_MESSAGE)
 
 
 def login():
@@ -149,27 +194,25 @@ def login():
         pause(page, 1500, 2500)
 
     deadline = time.monotonic() + (20 * 60)
+    announced = False
     while time.monotonic() < deadline:
         for open_page in context.pages:
             if open_page.is_closed():
                 continue
 
             if is_phone_verification(open_page):
-                open_page.close()
                 browser.close()
                 playwright.stop()
-                raise RuntimeError(
-                    "LinkedIn requested phone verification. The browser was closed "
-                    "and no information was submitted."
-                )
+                raise VerificationRequired("phone", PHONE_VERIFICATION_MESSAGE)
 
-            if is_captcha(open_page):
+            if is_captcha(open_page) and not announced:
                 open_page.bring_to_front()
                 print(
                     "LinkedIn CAPTCHA detected. Complete manual approval in "
                     "the browser.",
                     file=sys.stderr,
                 )
+                announced = True
 
             if is_feed(open_page):
                 open_page.bring_to_front()
@@ -186,9 +229,7 @@ def login():
 
     browser.close()
     playwright.stop()
-    raise RuntimeError(
-        "LinkedIn manual verification was not completed within 20 minutes."
-    )
+    raise VerificationRequired("captcha_timeout", CAPTCHA_TIMEOUT_MESSAGE)
 
 
 if __name__ == "__main__":

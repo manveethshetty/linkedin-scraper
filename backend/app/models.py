@@ -80,6 +80,8 @@ class SearchCandidate(db.Model):
     concerns = db.Column(db.JSON, nullable=False, default=list)
     selection_reason = db.Column(db.Text, nullable=False)
     summary = db.Column(db.Text, nullable=False)
+    # Hash of exactly what Gemini was given; unchanged input skips the call.
+    input_fingerprint = db.Column(db.String(64))
     ai_score = db.Column(db.Integer, nullable=False, default=0)
     ai_summary = db.Column(db.Text, nullable=False, default="")
     timeline_json = db.Column(db.JSON, nullable=False, default=list)
@@ -89,3 +91,48 @@ class SearchCandidate(db.Model):
 
     search = db.relationship("Search", back_populates="candidates")
     candidate = db.relationship("Candidate", back_populates="search_results")
+
+
+class SearchRun(db.Model):
+    """One background execution of a saved search (scrape + assessment)."""
+
+    __tablename__ = "search_runs"
+
+    ACTIVE_STATUSES = ("queued", "running")
+
+    id = db.Column(db.String(36), primary_key=True, default=lambda: str(uuid4()))
+    search_id = db.Column(
+        db.String(36),
+        db.ForeignKey("searches.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    # queued | running | completed | failed | verification_required
+    status = db.Column(db.String(30), nullable=False, default="queued")
+    message = db.Column(db.Text)
+    candidate_count = db.Column(db.Integer)
+    created_at = db.Column(
+        db.DateTime(timezone=True), nullable=False, default=utc_now
+    )
+    started_at = db.Column(db.DateTime(timezone=True))
+    finished_at = db.Column(db.DateTime(timezone=True))
+
+    search = db.relationship(
+        "Search",
+        backref=db.backref("runs", cascade="all, delete-orphan", passive_deletes=True),
+    )
+
+
+class BlockedProfile(db.Model):
+    """Profiles whose owners asked for deletion; never ingested again.
+
+    Only a SHA-256 hash of the normalized profile URL is kept, so the block
+    list itself holds no readable personal data.
+    """
+
+    __tablename__ = "blocked_profiles"
+
+    url_hash = db.Column(db.String(64), primary_key=True)
+    created_at = db.Column(
+        db.DateTime(timezone=True), nullable=False, default=utc_now
+    )

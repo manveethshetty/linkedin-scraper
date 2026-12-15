@@ -1,4 +1,6 @@
+import contextlib
 import csv
+import hashlib
 import json
 import os
 import random
@@ -9,7 +11,11 @@ from datetime import date
 from pathlib import Path
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
+from playwright.sync_api import Error as PlaywrightError
+
 from login import (
+    PHONE_VERIFICATION_MESSAGE,
+    VerificationRequired,
     is_captcha,
     is_phone_verification,
     login,
@@ -24,6 +30,47 @@ DEFAULT_CRITERIA = {
 OUTPUT_DIR = Path(__file__).resolve().parent / "output"
 DAILY_PROFILE_LIMIT = 50
 MID_RUN_BREAK_AFTER = 24
+MAX_CONSECUTIVE_PROFILE_FAILURES = 3
+# Process exit codes read by backend/app/services/linkedin_scraper.py.
+EXIT_OK = 0
+EXIT_VERIFICATION_REQUIRED = 3
+EXIT_BUSY = 4
+# Lines that hold a date range are short ("Jan 2020 - Present · 4 yrs").
+# Longer lines are description text that happens to mention years.
+MAX_DATE_LINE_LENGTH = 80
+# ...and start with the date, unlike a description that mentions "2019 - 2020".
+DATE_LINE_START = re.compile(r"^(?:[A-Za-z]{3,9}\.?\s+)?\d{4}\s*[-–]")
+SKILL_NOISE = re.compile(r"endorse|^show all|^see all|^\d+\s+\w+$", re.I)
+
+# Returns every <li> under the root in document order, with only its own
+# visible lines (nested <li> removed) and the index of its nearest <li>
+# ancestor. LinkedIn renders visible text in span[aria-hidden="true"];
+# pages without those spans fall back to plain text split on newlines.
+LIST_ITEMS_SCRIPT = """
+root => {
+  const skip = 'nav, header, footer, [role="tablist"], [role="menu"]';
+  const items = Array.from(root.querySelectorAll('li')).filter(li => !li.closest(skip));
+  const indexOf = new Map(items.map((li, index) => [li, index]));
+  const ownLines = li => {
+    const clone = li.cloneNode(true);
+    clone.querySelectorAll('li').forEach(node => node.remove());
+    const spans = Array.from(clone.querySelectorAll('span[aria-hidden="true"]'))
+      .filter(span => !span.parentElement.closest('span[aria-hidden="true"]'));
+    const raw = spans.length
+      ? spans.map(span => span.textContent || '')
+      : (clone.textContent || '').split('\\n');
+    return raw.map(text => text.replace(/\\s+/g, ' ').trim()).filter(Boolean);
+  };
+  const parentOf = li => {
+    let node = li.parentElement ? li.parentElement.closest('li') : null;
+    while (node && !indexOf.has(node)) {
+      node = node.parentElement ? node.parentElement.closest('li') : null;
+    }
+    return node ? indexOf.get(node) : null;
+  };
+  return items.map(li => ({ lines: ownLines(li), parent: parentOf(li) }));
+}
+"""
 CSV_FIELDS = (
     "Name",
     "Headline",
@@ -206,16 +253,111 @@ def parse_experience_entry(text, parent_company=None):
     }
 
 
+def _has_date_range(lines):
+    for line in lines[:4]:
+        if len(line) <= MAX_DATE_LINE_LENGTH and DATE_LINE_START.match(line):
+            start_date, end_date = parse_range(line)
+            if start_date and end_date:
+                return True
+    return False
+
+
+def experience_entries_from_items(items):
+    """Build employment history from LIST_ITEMS_SCRIPT output.
+
+    A position is a list item with its own date range and no dated items
+    inside it. An item that contains dated items is a company group, and its
+    first line is the company for every role inside it. Undated items inside
+    a position (description, skills) become that position's description.
+    """
+    children = {index: [] for index in range(len(items))}
+    for index, item in enumerate(items):
+        if item.get("parent") is not None:
+            children[item["parent"]].append(index)
+
+    dated = [_has_date_range(item.get("lines", [])) for item in items]
+    has_dated_descendant = [False] * len(items)
+    for index in reversed(range(len(items))):
+        has_dated_descendant[index] = any(
+            dated[child] or has_dated_descendant[child] for child in children[index]
+        )
+    is_position = [
+        dated[index] and not has_dated_descendant[index] for index in range(len(items))
+    ]
+
+    entries = []
+    for index, item in enumerate(items):
+        if not is_position[index]:
+            continue
+        parent_company = None
+        ancestor = item.get("parent")
+        while ancestor is not None:
+            if has_dated_descendant[ancestor]:
+                lines = items[ancestor].get("lines", [])
+                parent_company = (
+                    re.split(r"\s*[·•]\s*", lines[0], maxsplit=1)[0].strip()
+                    if lines else None
+                )
+                break
+            ancestor = items[ancestor].get("parent")
+
+        entry = parse_experience_entry("\n".join(item["lines"]), parent_company)
+        if not entry:
+            continue
+
+        extra_lines = []
+        pending = list(children[index])
+        while pending:
+            child = pending.pop(0)
+            extra_lines.extend(items[child].get("lines", []))
+            pending[0:0] = children[child]
+        if extra_lines:
+            entry["description"] = "\n".join(
+                line for line in [entry["description"], *extra_lines] if line
+            )
+        entries.append(entry)
+    return entries
+
+
+def skills_from_items(items):
+    skills = []
+    for item in items:
+        lines = item.get("lines", [])
+        if item.get("parent") is not None or not lines:
+            continue
+        name = lines[0]
+        if len(name) <= 80 and not SKILL_NOISE.search(name):
+            skills.append(name)
+    return list(dict.fromkeys(skills))
+
+
+def list_items(page):
+    root = page.locator("main").first
+    if not root.count():
+        root = page.locator("body")
+    return root.evaluate(LIST_ITEMS_SCRIPT)
+
+
+def handle_challenges(page):
+    """Stop on phone verification; wait for a person to solve a CAPTCHA."""
+    if is_phone_verification(page):
+        raise VerificationRequired("phone", PHONE_VERIFICATION_MESSAGE)
+    if is_captcha(page):
+        page = wait_for_manual_verification(page.context, page)
+    return page
+
+
+def profile_url_hash(profile_url):
+    return hashlib.sha256(
+        normalize_source_url(profile_url).encode("utf-8")
+    ).hexdigest()
+
+
 def collect_profile(page, person):
     profile_url = person["url"]
     page.goto(profile_url, wait_until="domcontentloaded", timeout=30000)
     page.locator("main").first.wait_for(state="visible", timeout=15000)
-    if is_phone_verification(page):
-        raise RuntimeError(
-            "LinkedIn requested phone verification while scraping a profile."
-        )
-    if is_captcha(page):
-        page = wait_for_manual_verification(page.context, page)
+    page = handle_challenges(page)
     expand_about(page)
 
     about = safe_text(page, (
@@ -239,14 +381,8 @@ def collect_profile(page, person):
 
     experience_url = profile_url.rstrip("/") + "/details/experience/"
     open_detail_page(page, experience_url)
-    if is_phone_verification(page):
-        raise RuntimeError(
-            "LinkedIn requested phone verification while reading employment history."
-        )
-    if is_captcha(page):
-        page = wait_for_manual_verification(page.context, page)
+    page = handle_challenges(page)
 
-    history = []
     main = page.locator("main").first
     text = (
         main.text_content(timeout=3000)
@@ -254,47 +390,18 @@ def collect_profile(page, person):
         else page.locator("body").text_content(timeout=3000)
     )
     experience_years, working_since = experience_from_text(text)
-
-    items = page.locator("main li, section li")
-    for index in range(items.count()):
-        item = items.nth(index)
-        if item.locator("li").count():
-            continue
-        try:
-            text = item.text_content(timeout=1000)
-        except Exception:
-            continue
-        parent = item.locator("xpath=ancestor::li[1]")
-        parent_company = None
-        if parent.count():
-            parent_lines = [
-                line.strip() for line in parent.first.text_content(timeout=1000).splitlines()
-                if line.strip()
-            ]
-            parent_company = parent_lines[0] if parent_lines else None
-        entry = parse_experience_entry(text, parent_company)
-        if entry:
-            history.append(entry)
+    history = experience_entries_from_items(list_items(page))
 
     skills_url = profile_url.rstrip("/") + "/details/skills/"
     open_detail_page(page, skills_url)
-    if is_phone_verification(page):
-        raise RuntimeError(
-            "LinkedIn requested phone verification while reading skills."
-        )
-    if is_captcha(page):
-        page = wait_for_manual_verification(page.context, page)
-    skills = page.locator("main li").evaluate_all(
-        """items => items.map(item => (item.textContent || '')
-          .split('\\n').map(value => value.trim()).filter(Boolean)[0])
-          .filter(Boolean)"""
-    )
+    page = handle_challenges(page)
+    skills = skills_from_items(list_items(page))
 
     return {
         **person,
         "name": name or person.get("name"),
         "headline": headline or person.get("headline"),
-        "skills": list(dict.fromkeys(skills)),
+        "skills": skills,
         "about": about,
         "source_url": person["url"],
         "consent_source": person.get("consent_source", "LinkedIn search result"),
@@ -421,9 +528,24 @@ def load_daily_state(path):
     }
 
 
+def _scrape_key(criteria):
+    # Progress files are per role and location (see output_paths); the
+    # experience threshold only filters results and does not change what is
+    # scraped, so it must not reset saved progress.
+    return (
+        str(criteria.get("technical_role", "")).strip().casefold(),
+        criteria.get("work_location"),
+    )
+
+
 def load_progress(path, criteria):
     saved = read_json_file(path)
-    if saved is None or saved.get("criteria") != criteria:
+    saved_criteria = saved.get("criteria") if isinstance(saved, dict) else None
+    if (
+        saved is None
+        or not isinstance(saved_criteria, dict)
+        or _scrape_key(saved_criteria) != _scrape_key(criteria)
+    ):
         return {
             "date": date.today().isoformat(),
             "criteria": criteria,
@@ -564,7 +686,13 @@ def save_progress(progress, daily_state, paths):
 
 
 def search_candidates(
-    page, criteria, progress, daily_state, paths, known_profile_urls=None
+    page,
+    criteria,
+    progress,
+    daily_state,
+    paths,
+    known_profile_urls=None,
+    blocked_profile_hashes=None,
 ):
     role = criteria["technical_role"]
     selected_location = criteria["work_location"]
@@ -588,12 +716,7 @@ def search_candidates(
         )
         page.goto(search_url, wait_until="domcontentloaded", timeout=30000)
         page.bring_to_front()
-        if is_phone_verification(page):
-            raise RuntimeError(
-                "LinkedIn requested phone verification while searching."
-            )
-        if is_captcha(page):
-            page = wait_for_manual_verification(page.context, page)
+        page = handle_challenges(page)
 
         apply_location_filter(page, location)
         filtered_url = page.url
@@ -614,12 +737,7 @@ def search_candidates(
                     wait_until="domcontentloaded",
                     timeout=30000,
                 )
-                if is_phone_verification(page):
-                    raise RuntimeError(
-                        "LinkedIn requested phone verification while paging search results."
-                    )
-                if is_captcha(page):
-                    page = wait_for_manual_verification(page.context, page)
+                page = handle_challenges(page)
 
             results = scrape_result_cards(page)
             before = len(people_by_url)
@@ -640,11 +758,16 @@ def search_candidates(
     known_urls = {
         normalize_source_url(url) for url in (known_profile_urls or [])
     }
+    blocked_hashes = set(blocked_profile_hashes or [])
     progress["known_profile_urls"] = []
 
     visited_this_run = False
+    consecutive_failures = 0
     for index, person in enumerate(people, start=1):
         profile_url = person["url"]
+        if blocked_hashes and profile_url_hash(profile_url) in blocked_hashes:
+            # The person asked for their data to be deleted; never revisit.
+            continue
         if normalize_source_url(profile_url) in known_urls:
             progress["known_profile_urls"].append(
                 normalize_source_url(profile_url)
@@ -712,36 +835,148 @@ def search_candidates(
                 file=sys.stderr,
             )
             save_progress(progress, daily_state, paths)
-        except RuntimeError as error:
-            print(str(error), file=sys.stderr)
+            consecutive_failures = 0
+        except PlaywrightError as error:
+            # One slow or odd profile should not end the run, but a closed
+            # browser or a run of failures means something is wrong
+            # (logged out, blocked, or the page layout changed).
             save_progress(progress, daily_state, paths)
+            if page.is_closed():
+                raise
+            consecutive_failures += 1
+            first_line = (str(error).strip().splitlines() or [type(error).__name__])[0]
+            print(
+                f"[{index}/{len(people)}] Could not read {person['name']}: {first_line}",
+                file=sys.stderr,
+            )
+            if consecutive_failures >= MAX_CONSECUTIVE_PROFILE_FAILURES:
+                raise RuntimeError(
+                    f"Stopped after {consecutive_failures} profiles in a row failed "
+                    "to load. LinkedIn may have logged out the session or changed "
+                    "its page layout."
+                ) from error
     return progress["candidates"]
 
 
-def main():
-    if len(sys.argv) > 3:
-        raise SystemExit(
-            "Pass optional JSON criteria and known profile URLs as arguments."
-        )
-    if len(sys.argv) >= 2:
+@contextlib.contextmanager
+def scraper_lock():
+    """Allow one scraper process at a time across the whole machine.
+
+    The OS releases the lock if the process dies, so a crash never leaves a
+    stale lock behind.
+    """
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    handle = open(OUTPUT_DIR / "scraper.lock", "a+")
+    try:
         try:
-            criteria = json.loads(sys.argv[1])
+            handle.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            handle.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    finally:
+        handle.close()
+
+
+def _string_list(value, name):
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise SystemExit(f"{name} must be a JSON string array.")
+    return value
+
+
+def read_request(argv, stdin):
+    """Return (criteria, known_profile_urls, blocked_profile_hashes).
+
+    The backend sends one JSON object on stdin (`search.py --stdin`) because
+    the list of known profile URLs grows without limit and would overflow the
+    Windows command-line length. Manual runs may still pass criteria and
+    known URLs as command-line JSON.
+    """
+    if argv[1:] == ["--stdin"]:
+        try:
+            payload = json.load(stdin)
+        except json.JSONDecodeError as error:
+            raise SystemExit(f"Invalid JSON on stdin: {error}")
+        if not isinstance(payload, dict) or not isinstance(payload.get("criteria"), dict):
+            raise SystemExit("stdin must hold a JSON object with a criteria object.")
+        return (
+            payload["criteria"],
+            _string_list(payload.get("known_profile_urls", []), "known_profile_urls"),
+            _string_list(
+                payload.get("blocked_profile_hashes", []), "blocked_profile_hashes"
+            ),
+        )
+
+    if len(argv) > 3:
+        raise SystemExit(
+            "Pass optional JSON criteria and known profile URLs as arguments, "
+            "or use --stdin."
+        )
+    criteria = DEFAULT_CRITERIA.copy()
+    if len(argv) >= 2:
+        try:
+            criteria = json.loads(argv[1])
         except json.JSONDecodeError as error:
             raise SystemExit(f"Invalid criteria JSON: {error}")
-    else:
-        criteria = DEFAULT_CRITERIA.copy()
-
     known_profile_urls = []
-    if len(sys.argv) == 3:
+    if len(argv) == 3:
         try:
-            known_profile_urls = json.loads(sys.argv[2])
+            known_profile_urls = json.loads(argv[2])
         except json.JSONDecodeError as error:
             raise SystemExit(f"Invalid known profile URL list: {error}")
-        if not isinstance(known_profile_urls, list) or not all(
-            isinstance(url, str) for url in known_profile_urls
-        ):
-            raise SystemExit("Known profile URLs must be a JSON string array.")
+        _string_list(known_profile_urls, "Known profile URLs")
+    return criteria, known_profile_urls, []
 
+
+def emit(payload):
+    """Write the single JSON result the backend reads from stdout."""
+    print(json.dumps(payload, ensure_ascii=False))
+
+
+def _close_session(session):
+    if session is None:
+        return
+    for close in (session["browser"].close, session["playwright"].stop):
+        try:
+            close()
+        except Exception:
+            pass
+
+
+def main():
+    criteria, known_profile_urls, blocked_profile_hashes = read_request(
+        sys.argv, sys.stdin
+    )
+
+    with scraper_lock() as acquired:
+        if not acquired:
+            message = "Another LinkedIn scrape is already running on this machine."
+            print(message, file=sys.stderr)
+            emit({"status": "busy", "message": message})
+            return EXIT_BUSY
+        return _run(criteria, known_profile_urls, blocked_profile_hashes)
+
+
+def _run(criteria, known_profile_urls, blocked_profile_hashes):
     paths = output_paths(criteria)
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     progress = load_progress(paths["progress"], criteria)
@@ -759,6 +994,7 @@ def main():
                 daily_state,
                 paths,
                 known_profile_urls,
+                blocked_profile_hashes,
             )
         else:
             print(
@@ -767,39 +1003,47 @@ def main():
                 file=sys.stderr,
             )
             candidates = progress["candidates"]
-
-        minimum_experience = criteria["minimum_experience"]
-        matching_candidates = [
-            candidate
-            for candidate in candidates
-            if candidate["total_experience_years"] is not None
-            and candidate["total_experience_years"] >= minimum_experience
-        ]
+    except VerificationRequired as error:
         save_progress(progress, daily_state, paths)
-        print(
-            f"Saved {len(candidates)} candidates to "
-            f"{paths['all_csv']} and {paths['json']}",
-            file=sys.stderr,
+        print(str(error), file=sys.stderr)
+        emit(
+            {
+                "status": "verification_required",
+                "reason": error.reason,
+                "message": str(error),
+            }
         )
-        print(
-            f"Saved {len(matching_candidates)} matching candidates to "
-            f"{paths['matches_csv']}",
-            file=sys.stderr,
-        )
-        print(
-            json.dumps(
-                {
-                    "candidates": candidates,
-                    "known_profile_urls": progress.get("known_profile_urls", []),
-                },
-                ensure_ascii=False,
-            )
-        )
+        return EXIT_VERIFICATION_REQUIRED
     finally:
-        if session is not None:
-            session["browser"].close()
-            session["playwright"].stop()
+        _close_session(session)
+
+    minimum_experience = criteria["minimum_experience"]
+    matching_candidates = [
+        candidate
+        for candidate in candidates
+        if candidate["total_experience_years"] is not None
+        and candidate["total_experience_years"] >= minimum_experience
+    ]
+    save_progress(progress, daily_state, paths)
+    print(
+        f"Saved {len(candidates)} candidates to "
+        f"{paths['all_csv']} and {paths['json']}",
+        file=sys.stderr,
+    )
+    print(
+        f"Saved {len(matching_candidates)} matching candidates to "
+        f"{paths['matches_csv']}",
+        file=sys.stderr,
+    )
+    emit(
+        {
+            "status": "ok",
+            "candidates": candidates,
+            "known_profile_urls": progress.get("known_profile_urls", []),
+        }
+    )
+    return EXIT_OK
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

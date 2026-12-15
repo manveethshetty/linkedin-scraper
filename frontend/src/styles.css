@@ -252,3 +252,10 @@ h1 {
   .detail-score span { max-width: 90px; text-align: right; }
   .detail-section { padding: 18px; }
 }
+
+.run-status { margin: 0 0 18px; padding: 16px 20px; border-left: 4px solid var(--blue); }
+.run-status h2 { margin: 0 0 4px; font: 700 16px 'Manrope', sans-serif; }
+.run-status p { margin: 4px 0 0; color: var(--muted); font-size: 14px; }
+.run-status .run-detail { color: var(--ink); font-family: ui-monospace, Consolas, monospace; font-size: 13px; overflow-wrap: anywhere; }
+.run-status.warning { border-left-color: #b54708; background: #fffaeb; }
+.run-status.error { border-left-color: #b42318; background: #fef3f2; }

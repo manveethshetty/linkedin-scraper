@@ -41,7 +41,7 @@
         "specifyBody": "json",
         "jsonBody": "={{ $json.body }}",
         "options": {
-          "timeout": 1200000
+          "timeout": 120000
         }
       },
       "type": "n8n-nodes-base.httpRequest",
