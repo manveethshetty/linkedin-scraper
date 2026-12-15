@@ -1,164 +1,255 @@
 import { useEffect, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { apiRequest } from '../api.js';
+import {
+  ArrowLeftIcon,
+  ExternalIcon,
+  ScoreBreakdown,
+  ScoreTile,
+  SkillChips,
+} from '../components.jsx';
+import {
+  formatRange,
+  formatYears,
+  groupByCompany,
+  initials,
+  locationLabel,
+  relativeTime,
+  rescore,
+  roleLabel,
+  scoreTone,
+} from '../format.js';
 
-function DisplayValue({ children }) {
-  return children || 'Not provided';
+function EmploymentHistory({ history }) {
+  const groups = groupByCompany(history);
+  return (
+    <section className="panel section" aria-labelledby="history-title">
+      <h2 id="history-title">Employment history</h2>
+      {!groups.length ? <p className="muted-note">No employment history listed.</p> : (
+      <ol className="companies">
+        {groups.map((group, groupIndex) => (
+          <li className="company" key={`${group.key}-${groupIndex}`}>
+            <h3 className="company-name">{group.company || 'Company not stated'}</h3>
+            <ol className="roles">
+              {group.roles.map((job, index) => (
+                <li className="role" key={`${job.role}-${job.start_date}-${index}`}>
+                  <span className="role-dot" aria-hidden="true" />
+                  <div>
+                    <h4>{job.role || 'Role not stated'}</h4>
+                    {(job.start_date || job.end_date || job.duration) && (
+                      <p className="role-dates">
+                        {formatRange(job.start_date, job.end_date)}
+                        {job.duration && <span> · {job.duration}</span>}
+                      </p>
+                    )}
+                    {job.description && <p className="role-description">{job.description}</p>}
+                  </div>
+                </li>
+              ))}
+            </ol>
+          </li>
+        ))}
+      </ol>
+      )}
+    </section>
+  );
+}
+
+function Assessment({ candidate }) {
+  const hasSummary = Boolean(candidate.ai_summary || candidate.summary);
+  if (!hasSummary && !candidate.strengths?.length && !candidate.concerns?.length && !candidate.selection_reason) {
+    return null;
+  }
+  return (
+    <section className="panel section" aria-labelledby="assessment-title">
+      <h2 id="assessment-title">
+        AI assessment
+        {candidate.role_query && <span className="section-note"> for {roleLabel(candidate.role_query)}</span>}
+      </h2>
+      {hasSummary && <p className="prose">{candidate.ai_summary || candidate.summary}</p>}
+      {candidate.selection_reason && (
+        <div className="callout">
+          <h3>Why select</h3>
+          <p>{candidate.selection_reason}</p>
+        </div>
+      )}
+      <div className="pros-cons">
+        {candidate.strengths?.length > 0 && (
+          <div>
+            <h3>Strengths</h3>
+            <ul className="points points-good">
+              {candidate.strengths.map((item) => <li key={item}>{item}</li>)}
+            </ul>
+          </div>
+        )}
+        {candidate.concerns?.length > 0 && (
+          <div>
+            <h3>Concerns</h3>
+            <ul className="points points-warn">
+              {candidate.concerns.map((item) => <li key={item}>{item}</li>)}
+            </ul>
+          </div>
+        )}
+      </div>
+      {candidate.assessed_at && (
+        <p className="muted-note">Assessed {relativeTime(candidate.assessed_at)} by Gemini from the profile data only.</p>
+      )}
+    </section>
+  );
 }
 
 export default function CandidateDetails() {
   const { candidateId } = useParams();
-  const [candidate, setCandidate] = useState(null);
+  const [params] = useSearchParams();
+  const fromSearch = params.get('search');
+  // The results page passes its "Minimum years" filter along.
+  const yearsParam = params.get('years');
+  const [loaded, setLoaded] = useState(null);
   const [error, setError] = useState('');
 
   useEffect(() => {
     let active = true;
-    apiRequest(`/api/candidates/${encodeURIComponent(candidateId)}`)
-      .then((payload) => {
-        if (active) setCandidate(payload.candidate);
-      })
-      .catch((requestError) => {
-        if (active) setError(requestError.message);
-      });
+    const query = fromSearch ? `?search_id=${encodeURIComponent(fromSearch)}` : '';
+    apiRequest(`/api/candidates/${encodeURIComponent(candidateId)}${query}`)
+      .then((payload) => active && setLoaded(payload.candidate))
+      .catch((requestError) => active && setError(requestError.message));
     return () => {
       active = false;
     };
-  }, [candidateId]);
+  }, [candidateId, fromSearch]);
+
+  const back = fromSearch
+    ? <Link className="back-link" to={`/search/${fromSearch}`}><ArrowLeftIcon /> Back to results</Link>
+    : <Link className="back-link" to="/"><ArrowLeftIcon /> New search</Link>;
 
   if (error) {
     return (
       <section className="details-page">
-        <Link className="back-link" to="/">← Back to search</Link>
+        {back}
         <p className="form-error" role="alert">{error}</p>
       </section>
     );
   }
-  if (!candidate) return <p className="loading-state">Loading candidate…</p>;
+  if (!loaded) return <p className="loading-state" role="status">Loading candidate…</p>;
 
-  const timeline = candidate.timeline_json?.length
-    ? candidate.timeline_json
-    : candidate.employment_history;
+  const scored = loaded.final_score != null;
+  const criteria = loaded.search_criteria;
+  const years = yearsParam !== null && Number(yearsParam) >= 0
+    ? Number(yearsParam)
+    : criteria?.minimum_experience;
+  const candidate = scored && years != null ? rescore(loaded, years) : loaded;
+  const scoreLabel = criteria
+    ? `For this search: ${locationLabel(criteria.work_location)}, ${years}+ years`
+    : 'For this search';
 
+  const history = candidate.employment_history?.length
+    ? candidate.employment_history
+    : candidate.timeline_json || [];
+  const profileUrl = candidate.linkedin_url || candidate.source_url;
   return (
-    <section className="details-page">
-      <Link className="back-link" to="/">← Back to search</Link>
-      <div className="detail-hero panel">
-        <div className="detail-identity">
-          <div className="avatar avatar-large" aria-hidden="true">
-            {candidate.name.trim().charAt(0).toUpperCase()}
-          </div>
+    <article className="details-page" aria-labelledby="candidate-name">
+      {back}
+
+      <header className="profile-header panel">
+        <div className="profile-identity">
+          <span className="avatar avatar-large" aria-hidden="true">{initials(candidate.name)}</span>
           <div>
-            <div className="eyebrow">CANDIDATE PROFILE</div>
-            <h1>{candidate.name}</h1>
-            <p className="detail-role">
-              <DisplayValue>{candidate.current_role}</DisplayValue>
-              {candidate.current_company && <> · {candidate.current_company}</>}
+            <h1 id="candidate-name">{candidate.name}</h1>
+            {candidate.headline && <p className="profile-headline">{candidate.headline}</p>}
+            <p className="card-facts">
+              <span>{candidate.work_location || 'Location not stated'}</span>
+              <span>{formatYears(candidate.total_experience_years)}</span>
+              <span>{candidate.current_company || 'Company not stated'}</span>
             </p>
           </div>
         </div>
-        <div className="detail-score">
-          <strong>{candidate.final_score ?? '—'}</strong>
-          <span>{candidate.recommendation || 'Not scored'}</span>
+        <div className="profile-actions">
+          {scored && (
+            <div className="score-labels">
+              <ScoreTile score={candidate.final_score} label={candidate.recommendation} size="lg" />
+              <span>{scoreLabel}</span>
+            </div>
+          )}
+          {profileUrl && (
+            <a className="button button-primary" href={profileUrl} target="_blank" rel="noreferrer">
+              Open LinkedIn profile <ExternalIcon />
+              <span className="visually-hidden"> (opens in a new tab)</span>
+            </a>
+          )}
         </div>
-      </div>
+      </header>
 
       <div className="detail-grid">
         <div className="detail-main">
-          <section className="panel detail-section">
-            <h2>About</h2>
-            <p className="preserve-lines">
-              <DisplayValue>{candidate.about}</DisplayValue>
+          <section className="panel section" aria-labelledby="about-title">
+            <h2 id="about-title">About</h2>
+            <p className={candidate.about ? 'prose preserve-lines' : 'muted-note'}>
+              {candidate.about || 'No About section listed.'}
             </p>
           </section>
-
-          <section className="panel detail-section">
-            <h2>Employment history</h2>
-            {timeline.length ? (
-              <ol className="timeline">
-                {timeline.map((job, index) => (
-                  <li className="timeline-item" key={`${job.company}-${job.role}-${index}`}>
-                    <span className="timeline-dot" aria-hidden="true" />
-                    <div className="timeline-content">
-                      <h3><DisplayValue>{job.role}</DisplayValue></h3>
-                      <strong><DisplayValue>{job.company}</DisplayValue></strong>
-                      <p className="timeline-dates">
-                        {job.start_date || 'Start date unavailable'} – {job.end_date || 'Present'}
-                        {job.duration && ` · ${job.duration}`}
-                      </p>
-                      {job.description && <p>{job.description}</p>}
-                    </div>
-                  </li>
-                ))}
-              </ol>
-            ) : (
-              <p>No employment history was provided.</p>
-            )}
-          </section>
+          <Assessment candidate={candidate} />
+          <EmploymentHistory history={history} />
         </div>
 
         <aside className="detail-side">
-          <section className="panel detail-section">
-            <h2>Profile</h2>
-            <dl className="profile-facts">
-              <div><dt>Current role</dt><dd><DisplayValue>{candidate.current_role}</DisplayValue></dd></div>
-              <div><dt>Current company</dt><dd><DisplayValue>{candidate.current_company}</DisplayValue></dd></div>
-              <div><dt>Location</dt><dd><DisplayValue>{candidate.work_location}</DisplayValue></dd></div>
-              <div>
-                <dt>Skills</dt>
-                <dd>
-                  {candidate.skills?.length
-                    ? candidate.skills.join(', ')
-                    : 'Not provided'}
-                </dd>
-              </div>
-              <div>
-                <dt>Total experience</dt>
-                <dd>
-                  {candidate.total_experience_years == null
-                    ? 'Not provided'
-                    : `${candidate.total_experience_years} years`}
-                </dd>
-              </div>
-            </dl>
-            {candidate.source_url && (
-              <a className="source-link" href={candidate.source_url} target="_blank" rel="noreferrer">
-                Open source profile ↗
+          {scored && (
+            <section className="panel section" aria-labelledby="score-title">
+              <h2 id="score-title">Score breakdown</h2>
+              <ScoreBreakdown candidate={candidate} />
+              <p className="muted-note">
+                Role fit is Gemini's 0–100 for {roleLabel(candidate.role_query)} and
+                stays the same in every search. The final score adds this search's
+                experience (35%) and location (15%), each met (100) or not (0), so it
+                changes from search to search.
+              </p>
+            </section>
+          )}
+
+          <section className="panel section" aria-labelledby="skills-title">
+            <h2 id="skills-title">Skills</h2>
+            {candidate.skills?.length > 0
+              ? <SkillChips skills={candidate.skills} />
+              : <p className="muted-note">No skills listed.</p>}
+          </section>
+
+          {candidate.other_roles?.length > 0 && (
+            <section className="panel section" aria-labelledby="other-title">
+              <h2 id="other-title">Role fit for other roles</h2>
+              <ul className="other-roles">
+                {candidate.other_roles.map((role) => (
+                  <li key={role.role_query}>
+                    {role.search_id ? (
+                      <Link to={`/search/${role.search_id}`}>{roleLabel(role.role_query)}</Link>
+                    ) : (
+                      <span>{roleLabel(role.role_query)}</span>
+                    )}
+                    <span className="role-fit">
+                      role fit{' '}
+                      <span className={`pill score-${scoreTone(role.ai_score)}`}>
+                        {role.ai_score}
+                      </span>
+                      <span className="visually-hidden"> out of 100</span>
+                    </span>
+                  </li>
+                ))}
+              </ul>
+              <p className="muted-note">
+                Role fit only. The final score also depends on each search's location
+                and years; open a role to see it.
+              </p>
+            </section>
+          )}
+
+          <p className="muted-note source-note">
+            Source: {candidate.consent_source || 'not recorded'} · last seen {relativeTime(candidate.last_seen_at)}
+            {profileUrl && (
+              <a className="source-url" href={profileUrl} target="_blank" rel="noreferrer">
+                {profileUrl}
               </a>
             )}
-            {candidate.consent_source && (
-              <p className="timeline-dates">Source: {candidate.consent_source}</p>
-            )}
-          </section>
-
-          <section className="panel detail-section">
-            <h2>AI assessment</h2>
-            {candidate.ai_score != null && (
-              <p className="timeline-dates">AI role score: {candidate.ai_score}/100</p>
-            )}
-            <p className="preserve-lines">
-              <DisplayValue>{candidate.ai_summary || candidate.summary}</DisplayValue>
-            </p>
-            <h3 className="assessment-heading">Strengths</h3>
-            {candidate.strengths.length ? (
-              <ul className="assessment-list">
-                {candidate.strengths.map((item, index) => <li key={index}>{item}</li>)}
-              </ul>
-            ) : <p>No strengths were identified from the supplied data.</p>}
-
-            <h3 className="assessment-heading">Concerns</h3>
-            {candidate.concerns.length ? (
-              <ul className="assessment-list concern-list">
-                {candidate.concerns.map((item, index) => <li key={index}>{item}</li>)}
-              </ul>
-            ) : <p>No concerns were identified from the supplied data.</p>}
-
-            <h3 className="assessment-heading">Why should we select this candidate?</h3>
-            <p className="preserve-lines">
-              <DisplayValue>{candidate.selection_reason}</DisplayValue>
-            </p>
-          </section>
+          </p>
         </aside>
       </div>
-    </section>
+    </article>
   );
 }

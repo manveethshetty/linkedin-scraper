@@ -1,0 +1,112 @@
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+export const ACTIVE_STATUSES = ['queued', 'running'];
+
+/** "2023-01" -> "Jan 2023"; anything else is returned unchanged. */
+export function formatMonth(value) {
+  const match = /^(\d{4})-(\d{2})$/.exec(value || '');
+  if (!match) return value || '';
+  return `${MONTHS[Number(match[2]) - 1]} ${match[1]}`;
+}
+
+/** "Jan 2023 – Present", "Jan 2020 – Mar 2022", or "" when no dates. */
+export function formatRange(start, end) {
+  if (!start && !end) return '';
+  return `${formatMonth(start) || 'Unknown'} – ${end ? formatMonth(end) : 'Present'}`;
+}
+
+export function formatYears(years) {
+  if (years == null) return 'Not stated';
+  const rounded = Math.round(years * 10) / 10;
+  return `${rounded} ${rounded === 1 ? 'year' : 'years'}`;
+}
+
+/** "just now", "5 min ago", "2 h ago", "3 days ago", or a date. */
+export function relativeTime(iso) {
+  if (!iso) return '';
+  const then = new Date(iso);
+  const seconds = Math.round((Date.now() - then.getTime()) / 1000);
+  if (seconds < 60) return 'just now';
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 24) return `${hours} h ago`;
+  const days = Math.round(hours / 24);
+  if (days < 7) return `${days} ${days === 1 ? 'day' : 'days'} ago`;
+  return then.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+}
+
+/** Colour band for a 0-100 score; matches the backend's recommendation bands. */
+export function scoreTone(score) {
+  if (score == null) return 'none';
+  if (score >= 80) return 'high';
+  if (score >= 60) return 'good';
+  if (score >= 40) return 'fair';
+  return 'low';
+}
+
+export function initials(name) {
+  const parts = (name || '?').trim().split(/\s+/);
+  return ((parts[0]?.[0] || '?') + (parts.length > 1 ? parts.at(-1)[0] : '')).toUpperCase();
+}
+
+export function locationLabel(location) {
+  return location === 'Both' ? 'Mangaluru or Udupi' : location;
+}
+
+/** "data analyst" -> "Data analyst" for role_query keys. */
+export function roleLabel(roleQuery) {
+  return roleQuery ? roleQuery.charAt(0).toUpperCase() + roleQuery.slice(1) : '';
+}
+
+/**
+ * Group consecutive roles at the same company, keeping their order and dates:
+ * [{ company, roles: [{ role, start_date, end_date, description }, ...] }].
+ */
+export function groupByCompany(history) {
+  const groups = [];
+  for (const job of history || []) {
+    const key = (job.company || '').trim().toLowerCase();
+    const last = groups.at(-1);
+    if (last && key && last.key === key) {
+      last.roles.push(job);
+    } else {
+      groups.push({ key, company: job.company, roles: [job] });
+    }
+  }
+  return groups;
+}
+
+// Python's round() rounds halves to even; match it so the browser and the
+// backend never disagree by one point.
+function roundHalfEven(value) {
+  const floor = Math.floor(value);
+  const diff = value - floor;
+  if (Math.abs(diff - 0.5) < 1e-9) return floor % 2 === 0 ? floor : floor + 1;
+  return Math.round(value);
+}
+
+function recommendationFor(score) {
+  if (score >= 80) return 'Highly Recommended';
+  if (score >= 60) return 'Recommended';
+  if (score >= 40) return 'Consider';
+  return 'Low Match';
+}
+
+/**
+ * Re-score a result for another minimum-experience value, with the backend's
+ * formula (score_candidate): role x 0.50 + experience x 0.35 + location x 0.15.
+ */
+export function rescore(candidate, minimumYears) {
+  const years = candidate.total_experience_years;
+  const experienceMatch = years != null && years >= minimumYears ? 100 : 0;
+  const finalScore = roundHalfEven(
+    candidate.role_match * 0.5 + experienceMatch * 0.35 + candidate.location_match * 0.15,
+  );
+  return {
+    ...candidate,
+    experience_match: experienceMatch,
+    final_score: finalScore,
+    recommendation: recommendationFor(finalScore),
+  };
+}

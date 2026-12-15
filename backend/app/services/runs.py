@@ -23,6 +23,13 @@ _queue = queue.Queue()
 _worker = None
 _worker_lock = threading.Lock()
 
+# Copies of login.CAPTCHA_WAITING_MESSAGE and login.CAPTCHA_WAIT_MINUTES (the
+# scraper is not importable from here); a test keeps them the same.
+CAPTCHA_WAITING_MESSAGE = (
+    "LinkedIn CAPTCHA: waiting for someone to solve it in the scraper's browser window."
+)
+CAPTCHA_WAIT_MINUTES = 5
+
 SKIPPED_FOR_VERIFICATION = (
     "Skipped: LinkedIn verification is required before more searches can run."
 )
@@ -30,6 +37,15 @@ SKIPPED_FOR_VERIFICATION = (
 
 def _now():
     return datetime.now(timezone.utc)
+
+
+def _waiting_for(run):
+    """"captcha" while the scraper waits for a person to solve one."""
+    if run.status == "running" and (run.message or "").strip().startswith(
+        CAPTCHA_WAITING_MESSAGE
+    ):
+        return "captcha"
+    return None
 
 
 def serialize_run(run):
@@ -43,6 +59,8 @@ def serialize_run(run):
         "created_at": run.created_at.isoformat() if run.created_at else None,
         "started_at": run.started_at.isoformat() if run.started_at else None,
         "finished_at": run.finished_at.isoformat() if run.finished_at else None,
+        "waiting_for": _waiting_for(run),
+        "captcha_wait_minutes": CAPTCHA_WAIT_MINUTES,
     }
 
 

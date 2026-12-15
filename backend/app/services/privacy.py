@@ -1,8 +1,10 @@
 import csv
 import json
+import shutil
+from urllib.parse import urlsplit
 from pathlib import Path
 
-from .search import CandidateDataError, normalize_source_url
+from .search import CandidateDataError, normalize_source_url, profile_url_hash
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 OUTPUT_DIR = PROJECT_ROOT / "output"
@@ -56,6 +58,16 @@ def remove_candidate_artifacts(profile_url):
     normalized_profile_url = normalize_source_url(profile_url)
     if not OUTPUT_DIR.exists():
         return
+
+    # Pages saved for parser debugging (search.py, SCRAPER_SAVE_HTML=1).
+    debug_folder = OUTPUT_DIR / "debug-html" / profile_url_hash(normalized_profile_url)
+    if debug_folder.is_dir():
+        shutil.rmtree(debug_folder)
+    # Saved search result pages list many people; drop any that show this one.
+    profile_path = urlsplit(normalized_profile_url).path.lower()
+    for results_page in (OUTPUT_DIR / "debug-html" / "search-results").glob("*.html"):
+        if profile_path in results_page.read_text(encoding="utf-8", errors="ignore").lower():
+            results_page.unlink()
 
     for path in OUTPUT_DIR.glob("*.json"):
         with path.open(encoding="utf-8") as json_file:

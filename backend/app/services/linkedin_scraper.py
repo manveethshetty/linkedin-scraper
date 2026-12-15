@@ -83,7 +83,10 @@ def search_linkedin_candidates(
         process = subprocess.Popen(
             [sys.executable, str(SCRIPT_PATH), "--stdin"],
             cwd=str(PROJECT_ROOT),
-            env=os.environ.copy(),
+            # The scraper's pipes must be UTF-8 like the decoding below; on
+            # Windows they default to cp1252, which garbles "·", accents and
+            # non-Latin names, and fails outright on emoji.
+            env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"},
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -108,6 +111,8 @@ def search_linkedin_candidates(
             line = line.strip()
             if line:
                 stderr_tail.append(line)
+                # Show the scraper's log in the backend's terminal as well.
+                print(f"[scraper] {line}", file=sys.stderr, flush=True)
 
     readers = [
         threading.Thread(target=read_stdout, daemon=True),

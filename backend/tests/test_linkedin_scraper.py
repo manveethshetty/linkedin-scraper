@@ -50,6 +50,22 @@ class ScraperProcessTests(unittest.TestCase):
         self.assertEqual(result["candidates"][0], {"count": 6000, "blocked": ["abc"]})
         self.assertEqual(result["known_profile_urls"], known[:1])
 
+    def test_non_ascii_text_survives_the_pipes(self):
+        name = "Zoë D’Souza · ಕನ್ನಡ 🚀"
+        result = self.run_script(
+            """
+            import json, sys
+            request = json.load(sys.stdin)
+            print(request["criteria"]["technical_role"], file=sys.stderr)
+            print(json.dumps({"status": "ok",
+                              "candidates": [{"name": request["criteria"]["technical_role"]}],
+                              "known_profile_urls": []}, ensure_ascii=False))
+            """,
+            criteria={"technical_role": name},
+            known_profile_urls=[],
+        )
+        self.assertEqual(result["candidates"][0]["name"], name)
+
     def test_verification_exit_code_raises_verification_required(self):
         with self.assertRaises(LinkedInVerificationRequired) as raised:
             self.run_script(

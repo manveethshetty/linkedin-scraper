@@ -1,6 +1,9 @@
+import json
 import os
 import sys
+import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
@@ -8,10 +11,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app import create_app
 from app.extensions import db
-from app.models import BlockedProfile, Candidate, SearchCandidate, SearchRun
+from app.models import BlockedProfile, Candidate, RoleScore, SearchRun
 from app.services.candidate_source import VerificationRequiredError
 from app.services.gemini import GeminiServiceError
+from app.services import scraper_status
 from app.services.search import (
+    normalize_role_query,
     normalize_source_url,
     profile_url_hash,
     score_candidate,
@@ -51,6 +56,72 @@ def make_candidate(handle, **overrides):
 
 
 class SearchServiceTests(unittest.TestCase):
+    def test_missing_optional_fields_reach_candidate_details(self):
+        app = create_app(TEST_CONFIG)
+        record = make_candidate(
+            "asha", about=None, current_company=None, current_role=None,
+            total_experience_years=None, skills=[], employment_history=[],
+        )
+        with app.test_client() as client, patch(
+            "app.services.search.search_candidates", return_value=[record]
+        ), patch("app.services.search.assess_role_match", return_value=ASSESSMENT):
+            search_body = client.post("/api/search", json=PAYLOAD).get_json()
+            candidate_id = search_body["candidates"][0]["candidate_id"]
+            details = client.get(f"/api/candidates/{candidate_id}").get_json()["candidate"]
+
+        self.assertEqual(search_body["run"]["status"], "completed")
+        self.assertIsNone(details["about"])
+        self.assertIsNone(details["current_company"])
+        self.assertEqual(details["employment_history"], [])
+        self.assertEqual(details["skills"], [])
+        self.assertEqual(details["source_url"], record["source_url"])
+
+    def test_search_startup_error_returns_json_500(self):
+        app = create_app(TEST_CONFIG)
+        with app.test_client() as client, patch(
+            "app.routes.get_or_create_search", side_effect=RuntimeError("database unavailable")
+        ), patch.object(app.logger, "exception") as log_error:
+            response = client.post("/api/search", json=PAYLOAD)
+
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(
+            response.get_json(), {"error": "Could not start the candidate search."}
+        )
+        log_error.assert_called_once()
+
+    def test_valid_candidate_survives_later_invalid_record(self):
+        app = create_app(TEST_CONFIG)
+        with app.test_client() as client, patch(
+            "app.services.search.search_candidates",
+            return_value=[make_candidate("kept"), make_candidate("bad", name="")],
+        ), patch("app.services.search.assess_role_match") as assess:
+            body = client.post("/api/search", json=PAYLOAD).get_json()
+
+        self.assertEqual(body["run"]["status"], "failed")
+        assess.assert_not_called()
+        with app.app_context():
+            self.assertEqual(
+                [candidate.name for candidate in Candidate.query.all()], ["Kept"]
+            )
+
+    def test_score_only_assessment_is_accepted(self):
+        app = create_app(TEST_CONFIG)
+        assessment = {
+            "score": 82,
+            "ai_summary": "Matches the role.",
+            "strengths": [],
+            "concerns": [],
+            "selection_reason": "Relevant work.",
+            "timeline_json": [],
+        }
+        with app.test_client() as client, patch(
+            "app.services.search.search_candidates", return_value=[make_candidate("asha")]
+        ), patch("app.services.search.assess_role_match", return_value=assessment):
+            body = client.post("/api/search", json=PAYLOAD).get_json()
+
+        self.assertEqual(body["run"]["status"], "completed")
+        self.assertEqual(body["candidates"][0]["ai_score"], 82)
+
     def test_normalizes_linkedin_profile_url(self):
         self.assertEqual(
             normalize_source_url(
@@ -154,7 +225,7 @@ class SearchServiceTests(unittest.TestCase):
         app = create_app(TEST_CONFIG)
         with app.app_context():
             candidate = Candidate(
-                normalized_source_url="https://www.linkedin.com/in/example",
+                linkedin_url="https://www.linkedin.com/in/example",
                 name="Example Candidate",
                 source_url="https://www.linkedin.com/in/example",
                 consent_source="approved source",
@@ -250,7 +321,7 @@ class SearchServiceTests(unittest.TestCase):
             self.assertEqual(assess.call_count, 1)
 
         with app.app_context():
-            self.assertEqual(SearchCandidate.query.count(), 2)
+            self.assertEqual(RoleScore.query.count(), 2)
             self.assertEqual(SearchRun.query.count(), 2)
 
     def test_restart_fails_runs_left_unfinished(self):
@@ -268,6 +339,283 @@ class SearchServiceTests(unittest.TestCase):
             self.assertEqual(
                 SearchRun.query.filter_by(status="running").count(), 0
             )
+
+
+    def test_role_query_is_trimmed_lowercased_and_collapsed(self):
+        self.assertEqual(normalize_role_query("  Data   Analyst "), "data analyst")
+
+    def test_one_gemini_score_serves_every_search_for_the_role(self):
+        app = create_app(TEST_CONFIG)
+        records = [
+            make_candidate("mangaluru-person"),
+            make_candidate("udupi-person", work_location="Udupi, Karnataka"),
+        ]
+        with app.test_client() as client, patch(
+            "app.services.search.search_candidates", return_value=records
+        ), patch(
+            "app.services.search.assess_role_match", return_value=ASSESSMENT
+        ) as assess:
+            mangaluru = client.post("/api/search", json=PAYLOAD).get_json()
+            udupi = client.post(
+                "/api/search",
+                json={**PAYLOAD, "technical_role": " machine  learning engineer",
+                      "work_location": "Udupi"},
+            ).get_json()
+
+        self.assertEqual(assess.call_count, 2)  # once per person, not per search
+        self.assertNotEqual(mangaluru["search_id"], udupi["search_id"])
+        self.assertEqual(
+            [(c["name"], c["location_match"]) for c in udupi["candidates"]],
+            [("Udupi-Person", 100), ("Mangaluru-Person", 0)],
+        )
+        self.assertEqual(mangaluru["candidates"][0]["name"], "Mangaluru-Person")
+        with app.app_context():
+            self.assertEqual(
+                {score.role_query for score in RoleScore.query.all()},
+                {"machine learning engineer"},
+            )
+
+    def test_candidate_details_show_search_score_and_other_roles(self):
+        app = create_app(TEST_CONFIG)
+        analyst = {**ASSESSMENT, "role_match": 40, "summary": "Some analysis work."}
+        with app.test_client() as client, patch(
+            "app.services.search.search_candidates",
+            return_value=[make_candidate("asha")],
+        ), patch(
+            "app.services.search.assess_role_match",
+            side_effect=[ASSESSMENT, analyst],
+        ):
+            ml = client.post("/api/search", json=PAYLOAD).get_json()
+            data = client.post(
+                "/api/search", json={**PAYLOAD, "technical_role": "Data Analyst"}
+            ).get_json()
+            candidate_id = ml["candidates"][0]["candidate_id"]
+
+            details = client.get(
+                f"/api/candidates/{candidate_id}?search_id={ml['search_id']}"
+            ).get_json()["candidate"]
+            self.assertEqual(details["role_query"], "machine learning engineer")
+            self.assertEqual(details["final_score"], 90)
+            self.assertEqual(details["search_id"], ml["search_id"])
+            self.assertEqual(
+                [(r["role_query"], r["ai_score"]) for r in details["other_roles"]],
+                [("data analyst", 40)],
+            )
+
+            latest = client.get(f"/api/candidates/{candidate_id}").get_json()["candidate"]
+            self.assertEqual(latest["role_query"], "data analyst")
+            self.assertEqual(latest["search_id"], data["search_id"])
+
+    def test_deleting_candidate_removes_role_scores(self):
+        app = create_app(TEST_CONFIG)
+        with app.test_client() as client, patch.dict(
+            os.environ, {"INTERNAL_API_TOKEN": "test-token"}
+        ), patch(
+            "app.services.search.search_candidates",
+            return_value=[make_candidate("asha")],
+        ), patch(
+            "app.services.search.assess_role_match", return_value=ASSESSMENT
+        ), patch("app.routes.remove_candidate_artifacts"):
+            body = client.post("/api/search", json=PAYLOAD).get_json()
+            candidate_id = body["candidates"][0]["candidate_id"]
+            response = client.delete(
+                f"/api/internal/candidates/{candidate_id}",
+                headers={"Authorization": "Bearer test-token"},
+            )
+            self.assertEqual(response.status_code, 200)
+            after = client.get(f"/api/search/{body['search_id']}/candidates").get_json()
+
+        self.assertEqual(after["candidates"], [])
+        with app.app_context():
+            self.assertEqual(RoleScore.query.count(), 0)
+
+    def test_lists_recent_searches_with_counts_and_runs(self):
+        app = create_app(TEST_CONFIG)
+        with app.test_client() as client, patch(
+            "app.services.search.search_candidates",
+            return_value=[make_candidate("asha"), make_candidate("ravi")],
+        ), patch("app.services.search.assess_role_match", return_value=ASSESSMENT):
+            created = client.post("/api/search", json=PAYLOAD).get_json()
+            listing = client.get("/api/searches").get_json()["searches"]
+
+        self.assertEqual(len(listing), 1)
+        self.assertEqual(listing[0]["search_id"], created["search_id"])
+        self.assertEqual(listing[0]["candidate_count"], 2)
+        self.assertEqual(listing[0]["run"]["status"], "completed")
+        self.assertEqual(listing[0]["criteria"]["work_location"], "Mangaluru")
+
+    def test_scraper_status_counts_todays_profiles_only(self):
+        app = create_app(TEST_CONFIG)
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            scraper_status, "OUTPUT_DIR", Path(directory)
+        ), patch.dict(os.environ, {"MAX_PROFILES_PER_RUN": "5"}), app.test_client() as client:
+            state = Path(directory) / "scrape-daily-limit.json"
+            state.write_text(
+                json.dumps({"date": date.today().isoformat(),
+                            "visited_urls": ["a", "b", "c"]}),
+                encoding="utf-8",
+            )
+            today = client.get("/api/scraper/status").get_json()
+            state.write_text(
+                json.dumps({"date": "2000-01-01", "visited_urls": ["a"]}),
+                encoding="utf-8",
+            )
+            stale = client.get("/api/scraper/status").get_json()
+
+        self.assertEqual(today["profiles_used_today"], 3)
+        self.assertEqual(today["daily_limit"], 50)
+        self.assertEqual(today["per_run_limit"], 5)
+        self.assertFalse(today["verification_pending"])
+        self.assertNotIn("visited_urls", today)
+        self.assertEqual(stale["profiles_used_today"], 0)
+
+    def test_backend_daily_limit_matches_scraper(self):
+        root = str(Path(__file__).resolve().parents[2])
+        sys.path.insert(0, root)
+        try:
+            import search as scraper
+        finally:
+            sys.path.remove(root)
+        self.assertEqual(scraper_status.DAILY_PROFILE_LIMIT, scraper.DAILY_PROFILE_LIMIT)
+
+
+    def test_stored_person_is_scored_for_a_new_role_without_scraping(self):
+        """The Aditya case: found by one role's search, ranked in another's."""
+        app = create_app(TEST_CONFIG)
+        full_stack = {**ASSESSMENT, "role_match": 90}
+        ai = {**ASSESSMENT, "role_match": 85}
+        with app.test_client() as client:
+            with patch(
+                "app.services.search.search_candidates",
+                return_value=[make_candidate("aditya")],
+            ), patch("app.services.search.assess_role_match", return_value=full_stack):
+                client.post("/api/search", json={**PAYLOAD, "technical_role": "Full Stack Developer"})
+            # LinkedIn's AI Engineer results do not list him this time.
+            with patch("app.services.search.search_candidates", return_value=[]), patch(
+                "app.services.search.assess_role_match", return_value=ai
+            ) as assess:
+                body = client.post(
+                    "/api/search", json={**PAYLOAD, "technical_role": "AI Engineer"}
+                ).get_json()
+
+            self.assertEqual(assess.call_count, 1)
+            self.assertEqual(assess.call_args.args[0], "AI Engineer")
+            self.assertEqual(
+                [(c["name"], c["role_match"]) for c in body["candidates"]],
+                [("Aditya", 85)],
+            )
+            details = client.get(
+                f"/api/candidates/{body['candidates'][0]['candidate_id']}"
+                f"?search_id={body['search_id']}"
+            ).get_json()["candidate"]
+
+        self.assertEqual(details["role_match"], 85)
+        self.assertEqual(details["search_criteria"]["technical_role"], "AI Engineer")
+        self.assertEqual(
+            [(r["role_query"], r["ai_score"]) for r in details["other_roles"]],
+            [("full stack developer", 90)],
+        )
+        self.assertIsNotNone(details["other_roles"][0]["search_id"])
+
+    def test_stored_people_scoring_is_capped_and_oldest_first(self):
+        app = create_app(TEST_CONFIG)
+        people = [make_candidate(f"person-{index}") for index in range(3)]
+        with app.test_client() as client, patch.dict(
+            os.environ, {"MAX_STORED_ASSESSMENTS_PER_RUN": "1"}
+        ):
+            for person in people:
+                with patch(
+                    "app.services.search.search_candidates", return_value=[person]
+                ), patch("app.services.search.assess_role_match", return_value=ASSESSMENT):
+                    client.post("/api/search", json={**PAYLOAD, "technical_role": "Tester"})
+            with patch("app.services.search.search_candidates", return_value=[]), patch(
+                "app.services.search.assess_role_match", return_value=ASSESSMENT
+            ) as assess:
+                first = client.post("/api/search", json=PAYLOAD).get_json()
+                second = client.post("/api/search", json=PAYLOAD).get_json()
+
+        self.assertEqual(assess.call_count, 2)
+        self.assertEqual([c["name"] for c in first["candidates"]], ["Person-0"])
+        self.assertEqual(len(second["candidates"]), 2)
+
+    def test_stored_people_elsewhere_are_not_scored(self):
+        app = create_app(TEST_CONFIG)
+        with app.test_client() as client:
+            with patch(
+                "app.services.search.search_candidates",
+                return_value=[make_candidate("far", work_location="Bengaluru")],
+            ), patch("app.services.search.assess_role_match", return_value=ASSESSMENT):
+                client.post("/api/search", json={**PAYLOAD, "technical_role": "Tester"})
+            with patch("app.services.search.search_candidates", return_value=[]), patch(
+                "app.services.search.assess_role_match", return_value=ASSESSMENT
+            ) as assess:
+                body = client.post("/api/search", json=PAYLOAD).get_json()
+        assess.assert_not_called()
+        self.assertEqual(body["candidates"], [])
+
+    def test_experience_is_a_filter_not_a_new_search(self):
+        app = create_app(TEST_CONFIG)
+        with app.test_client() as client, patch(
+            "app.services.search.search_candidates", return_value=[make_candidate("asha")]
+        ), patch("app.services.search.assess_role_match", return_value=ASSESSMENT):
+            two = client.post("/api/search", json=PAYLOAD).get_json()
+            five = client.post(
+                "/api/search", json={**PAYLOAD, "minimum_experience": 5}
+            ).get_json()
+            listing = client.get("/api/searches").get_json()["searches"]
+
+        self.assertEqual(two["search_id"], five["search_id"])
+        self.assertEqual(five["criteria"]["minimum_experience"], 5)
+        # Asha has 3 years: met at 2+, not at 5+.
+        self.assertEqual(two["candidates"][0]["experience_match"], 100)
+        self.assertEqual(five["candidates"][0]["experience_match"], 0)
+        self.assertEqual(len(listing), 1)
+
+
+    def _search_with_role_fits(self, client, fits):
+        people = [make_candidate(f"fit-{fit}") for fit in fits]
+        results = iter([{**ASSESSMENT, "role_match": fit} for fit in fits])
+        with patch("app.services.search.search_candidates", return_value=people), patch(
+            "app.services.search.assess_role_match", side_effect=lambda *a: next(results)
+        ):
+            return client.post("/api/search", json=PAYLOAD).get_json()
+
+    def test_results_hide_role_fit_below_cutoff(self):
+        app = create_app(TEST_CONFIG)
+        with app.test_client() as client:
+            body = self._search_with_role_fits(client, [30, 50, 80])
+            everyone = client.get(
+                f"/api/search/{body['search_id']}/candidates?include_hidden=1"
+            ).get_json()
+            listing = client.get("/api/searches").get_json()["searches"]
+
+        self.assertEqual(sorted(c["role_match"] for c in body["candidates"]), [50, 80])
+        self.assertEqual(body["hidden_count"], 1)
+        self.assertEqual(body["min_role_fit"], 50)
+        self.assertEqual(sorted(c["role_match"] for c in everyone["candidates"]), [30, 50, 80])
+        self.assertEqual(everyone["hidden_count"], 1)
+        self.assertEqual(listing[0]["candidate_count"], 2)
+
+    def test_min_role_fit_zero_hides_nobody(self):
+        app = create_app(TEST_CONFIG)
+        with app.test_client() as client, patch.dict(os.environ, {"MIN_ROLE_FIT": "0"}):
+            body = self._search_with_role_fits(client, [0, 30, 80])
+        self.assertEqual(len(body["candidates"]), 3)
+        self.assertEqual(body["hidden_count"], 0)
+
+
+    def test_run_flags_a_captcha_wait(self):
+        from app.services.runs import CAPTCHA_WAITING_MESSAGE, serialize_run
+
+        waiting = SearchRun(search_id="x", status="running", message=CAPTCHA_WAITING_MESSAGE)
+        self.assertEqual(serialize_run(waiting)["waiting_for"], "captcha")
+        self.assertEqual(serialize_run(waiting)["captcha_wait_minutes"], 5)
+        for run in (
+            SearchRun(search_id="x", status="completed", message=CAPTCHA_WAITING_MESSAGE),
+            SearchRun(search_id="x", status="running", message="Visiting profile 2 of 5"),
+            SearchRun(search_id="x", status="running", message=None),
+        ):
+            self.assertIsNone(serialize_run(run)["waiting_for"])
 
 
 if __name__ == "__main__":

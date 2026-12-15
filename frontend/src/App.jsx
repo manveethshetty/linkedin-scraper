@@ -1,4 +1,4 @@
-import { Navigate, Route, Routes } from 'react-router-dom';
+import { Link, Navigate, NavLink, Route, Routes } from 'react-router-dom';
 import CandidateDetails from './pages/CandidateDetails.jsx';
 import SearchPage from './pages/SearchPage.jsx';
 import SearchResults from './pages/SearchResults.jsx';
@@ -6,14 +6,19 @@ import SearchResults from './pages/SearchResults.jsx';
 export default function App() {
   return (
     <div className="app-shell">
+      <a className="skip-link" href="#main">Skip to content</a>
       <header className="topbar">
-        <a className="brand" href="/">
-          <span className="brand-mark" aria-hidden="true">A</span>
-          <span>Talent<span className="brand-light">Scout</span></span>
-        </a>
-        <span className="topbar-label">AI Recruiter</span>
+        <div className="topbar-inner">
+          <Link className="brand" to="/">
+            <span className="brand-mark" aria-hidden="true">TS</span>
+            <span>TalentScout</span>
+          </Link>
+          <nav aria-label="Main">
+            <NavLink className="nav-link" to="/" end>New search</NavLink>
+          </nav>
+        </div>
       </header>
-      <main className="page-container">
+      <main className="page-container" id="main">
         <Routes>
           <Route path="/" element={<SearchPage />} />
           <Route path="/search/:searchId" element={<SearchResults />} />

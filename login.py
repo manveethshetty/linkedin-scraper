@@ -41,8 +41,15 @@ PHONE_VERIFICATION_MESSAGE = (
     "submitting anything. Sign in to LinkedIn yourself in a normal browser, "
     "complete the verification, run `python login.py`, then start the search again."
 )
+# How long a run waits for a person to solve a CAPTCHA in the visible browser.
+CAPTCHA_WAIT_MINUTES = 5
+# Logged while waiting; the backend recognises it (runs.CAPTCHA_WAITING_MESSAGE)
+# to show the frontend's CAPTCHA notice, so keep the two the same.
+CAPTCHA_WAITING_MESSAGE = (
+    "LinkedIn CAPTCHA: waiting for someone to solve it in the scraper's browser window."
+)
 CAPTCHA_TIMEOUT_MESSAGE = (
-    "LinkedIn showed a CAPTCHA that was not completed within 20 minutes. "
+    f"LinkedIn showed a CAPTCHA that was not completed within {CAPTCHA_WAIT_MINUTES} minutes. "
     "Run `python login.py`, complete the check in the browser window, then "
     "start the search again."
 )
@@ -117,7 +124,9 @@ def type_like_human(locator, text):
         locator.type(character, delay=random.randint(60, 180))
 
 
-def wait_for_manual_verification(context, page, timeout_ms=20 * 60 * 1000):
+def wait_for_manual_verification(
+    context, page, timeout_ms=CAPTCHA_WAIT_MINUTES * 60 * 1000
+):
     """Wait for a person to solve a CAPTCHA in the visible browser.
 
     Phone verification is never waited on: it raises VerificationRequired at
@@ -134,10 +143,7 @@ def wait_for_manual_verification(context, page, timeout_ms=20 * 60 * 1000):
             return page
         if not announced:
             page.bring_to_front()
-            print(
-                "LinkedIn CAPTCHA detected. Complete manual approval in the browser.",
-                file=sys.stderr,
-            )
+            print(CAPTCHA_WAITING_MESSAGE, file=sys.stderr, flush=True)
             announced = True
         time.sleep(1)
 
@@ -193,7 +199,7 @@ def login():
         page.get_by_role("button", name="Sign in", exact=True).first.click()
         pause(page, 1500, 2500)
 
-    deadline = time.monotonic() + (20 * 60)
+    deadline = time.monotonic() + (CAPTCHA_WAIT_MINUTES * 60)
     announced = False
     while time.monotonic() < deadline:
         for open_page in context.pages:
@@ -207,11 +213,7 @@ def login():
 
             if is_captcha(open_page) and not announced:
                 open_page.bring_to_front()
-                print(
-                    "LinkedIn CAPTCHA detected. Complete manual approval in "
-                    "the browser.",
-                    file=sys.stderr,
-                )
+                print(CAPTCHA_WAITING_MESSAGE, file=sys.stderr, flush=True)
                 announced = True
 
             if is_feed(open_page):

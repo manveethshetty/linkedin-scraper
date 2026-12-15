@@ -199,23 +199,25 @@ def run_demo(criteria=None, *, visible=False, full_pace=False):
     ) as matches_file:
         matching_rows = list(csv.DictReader(matches_file))
     saved_results = json.loads(paths["json"].read_text(encoding="utf-8"))
+    # MAX_PROFILES_PER_RUN (e.g. 5 for a live test) lowers the visit count.
+    visits = search.max_profiles_per_run()
     expected_matches = sum(
         (4 if index % 2 else 1) >= criteria["minimum_experience"]
-        for index in range(1, 51)
+        for index in range(1, visits + 1)
     )
 
     profile_requests = [
         url for url in requested_urls
         if re.fullmatch(r"/in/offline-demo-\d{3}", urlsplit(url).path)
     ]
-    assert len(candidates) == 50, f"Expected 50 candidates, got {len(candidates)}"
-    assert len(state["visited_urls"]) == 50
-    assert state["mid_run_break_taken"] is True
-    assert len(backup_rows) == 50
+    assert len(candidates) == visits, f"Expected {visits} candidates, got {len(candidates)}"
+    assert len(state["visited_urls"]) == visits
+    assert state["mid_run_break_taken"] is (visits > search.MID_RUN_BREAK_AFTER)
+    assert len(backup_rows) == visits
     assert len(matching_rows) == expected_matches
-    assert len(saved_results["all"]) == 50
+    assert len(saved_results["all"]) == visits
     assert len(saved_results["matches"]) == expected_matches
-    assert len(profile_requests) == 50
+    assert len(profile_requests) == visits
     assert all("Full About" in candidate["about"] for candidate in candidates)
     assert all(candidate["employment_history"] for candidate in candidates)
     assert all(candidate["employment_history"][0]["company"] == "Demo Company" for candidate in candidates)
@@ -228,12 +230,25 @@ def run_demo(criteria=None, *, visible=False, full_pace=False):
     )
     assert all(candidate["skills"] == ["Python", "SQL", "Data Analysis"] for candidate in candidates)
     if not full_pace:
-        assert any(30 <= seconds <= 60 for seconds in waits)
-        assert len([seconds for seconds in waits if seconds == 2]) == 49
+        if visits > search.MID_RUN_BREAK_AFTER:
+            assert any(30 <= seconds <= 60 for seconds in waits)
+        assert len([seconds for seconds in waits if seconds == 2]) == visits - 1
+    if search.save_html_enabled():
+        debug_root = output_dir / search.DEBUG_HTML_DIRNAME
+        saved = sorted(path for path in debug_root.iterdir() if path.name != "search-results")
+        assert len(saved) == visits, f"Expected {visits} debug folders, got {len(saved)}"
+        results_pages = list((debug_root / "search-results").glob("*.html"))
+        assert results_pages, "Expected saved search result pages"
+        assert all(
+            sorted(path.name for path in folder.iterdir())
+            == ["experience.html", "profile.html", "skills.html"]
+            for folder in saved
+        )
+        print(f"Debug HTML: {output_dir / search.DEBUG_HTML_DIRNAME}")
 
-    print(f"PASS: {PROFILE_COUNT} synthetic results, 50 profiles visited and saved")
+    print(f"PASS: {PROFILE_COUNT} synthetic results, {visits} profiles visited and saved")
     print("About, experience, skills, daily cap, break, and output files verified")
-    print(f"{expected_matches} of the 50 visited profiles meet the experience filter")
+    print(f"{expected_matches} of the {visits} visited profiles meet the experience filter")
     print(f"Output: {output_dir}")
     print(f"CSV: {paths['all_csv']}")
     return output_dir

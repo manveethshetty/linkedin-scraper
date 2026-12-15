@@ -1,12 +1,13 @@
 import hashlib
 import json
 import math
+import os
 import re
 from datetime import datetime, timezone
 from urllib.parse import urlsplit, urlunsplit
 
 from ..extensions import db
-from ..models import BlockedProfile, Candidate, Search, SearchCandidate
+from ..models import BlockedProfile, Candidate, RoleScore, Search
 from .candidate_source import search_candidates
 from .gemini import assess_role_match
 
@@ -39,10 +40,24 @@ def validate_criteria(payload):
     }
 
 
+# Part of every assessment fingerprint: raise it when the Gemini prompt or
+# schema changes so stored scores are recomputed on the next run.
+ASSESSMENT_VERSION = 2
+
+
+def normalize_role_query(technical_role):
+    """'  Data  Analyst ' -> 'data analyst': the role key in role_scores."""
+    return " ".join(str(technical_role).split()).casefold()
+
+
 def criteria_fingerprint(criteria):
+    """Identity of a saved search: role and location only.
+
+    What is scraped depends only on these two; minimum experience is a filter
+    applied to the results, so it is not part of the identity.
+    """
     stable = {
-        "technical_role": criteria["technical_role"].strip().casefold(),
-        "minimum_experience": criteria["minimum_experience"],
+        "role_query": normalize_role_query(criteria["technical_role"]),
         "work_location": criteria["work_location"],
     }
     return hashlib.sha256(
@@ -95,10 +110,14 @@ def profile_url_hash(profile_url):
     ).hexdigest()
 
 
-def assessment_fingerprint(technical_role, candidate_payload):
+def assessment_fingerprint(role_query, candidate_payload):
     return hashlib.sha256(
         json.dumps(
-            {"technical_role": technical_role, "candidate": candidate_payload},
+            {
+                "version": ASSESSMENT_VERSION,
+                "role_query": role_query,
+                "candidate": candidate_payload,
+            },
             sort_keys=True,
             ensure_ascii=False,
             default=str,
@@ -144,6 +163,7 @@ def normalize_candidate(record):
                 "start_date": start_date,
                 "end_date": end_date,
                 "duration": _optional_text(item.get("duration")),
+                "location": _optional_text(item.get("location")),
                 "description": _optional_text(item.get("description")),
             }
         )
@@ -156,7 +176,7 @@ def normalize_candidate(record):
         "source_url": source_url.strip(),
         "consent_source": _optional_text(record.get("consent_source")),
         "skills": _string_list(record.get("skills", []), "skills"),
-        "normalized_source_url": normalized_url,
+        "linkedin_url": normalized_url,
         "current_company": _optional_text(record.get("current_company")),
         "current_role": current_role,
         "total_experience_years": (
@@ -244,6 +264,10 @@ def get_or_create_search(criteria):
     fingerprint = criteria_fingerprint(criteria)
     search = Search.query.filter_by(criteria_hash=fingerprint).first()
     if search:
+        # The newest experience value becomes the results page's default filter.
+        if search.minimum_experience != criteria["minimum_experience"]:
+            search.minimum_experience = criteria["minimum_experience"]
+            db.session.commit()
         return search
 
     search = Search(
@@ -257,22 +281,64 @@ def get_or_create_search(criteria):
     return search
 
 
-def execute_saved_search(search, on_progress=None):
-    criteria = {
+CANDIDATE_FIELDS = (
+    "name",
+    "headline",
+    "about",
+    "source_url",
+    "consent_source",
+    "skills",
+    "current_company",
+    "current_role",
+    "total_experience_years",
+    "work_location",
+    "employment_history",
+)
+# What Gemini sees. The name is shown to the recruiter but never affects it.
+ASSESSED_FIELDS = (
+    "headline",
+    "about",
+    "skills",
+    "current_role",
+    "current_company",
+    "total_experience_years",
+    "work_location",
+    "employment_history",
+)
+
+
+def max_stored_assessments_per_run():
+    """MAX_STORED_ASSESSMENTS_PER_RUN: Gemini calls for already-stored people."""
+    raw = os.getenv("MAX_STORED_ASSESSMENTS_PER_RUN", "").strip()
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 30
+
+
+def search_criteria(search):
+    return {
         "technical_role": search.technical_role,
         "minimum_experience": search.minimum_experience,
         "work_location": search.work_location,
     }
 
-    existing_candidates = (
-        Candidate.query.join(SearchCandidate)
-        .filter(SearchCandidate.search_id == search.id)
-        .all()
-    )
+
+def _candidate_record(candidate):
+    return {
+        "linkedin_url": candidate.linkedin_url,
+        **{key: getattr(candidate, key) for key in CANDIDATE_FIELDS},
+    }
+
+
+def execute_saved_search(search, on_progress=None):
+    criteria = search_criteria(search)
+    role_query = normalize_role_query(search.technical_role)
+
     known_profile_urls = [
         profile_url
         for (profile_url,) in Candidate.query.with_entities(
-            Candidate.normalized_source_url
+            Candidate.linkedin_url
         ).all()
     ]
     blocked_hashes = {
@@ -301,157 +367,198 @@ def execute_saved_search(search, on_progress=None):
     ):
         raise CandidateDataError("Candidate source returned invalid known profile URLs.")
 
-    candidates_by_url = {}
+    # 1. Upsert everyone the scraper returned into candidates, by linkedin_url.
+    # Commit each valid profile so a bad record later in the batch cannot
+    # discard candidates the scraper already finished processing.
+    relevant_urls = set()
     for record in supplied_records:
         candidate_data = normalize_candidate(record)
-        if profile_url_hash(candidate_data["normalized_source_url"]) in blocked_hashes:
+        url = candidate_data["linkedin_url"]
+        if profile_url_hash(url) in blocked_hashes:
             continue
-        candidates_by_url[candidate_data["normalized_source_url"]] = candidate_data
-
-    discovered_urls = {
-        normalize_source_url(url) for url in discovered_known_urls
-    }
-    known_candidates = Candidate.query.filter(
-        Candidate.normalized_source_url.in_(discovered_urls)
-    ).all() if discovered_urls else []
-    candidates_to_reuse = {
-        candidate.id: candidate
-        for candidate in [*known_candidates, *existing_candidates]
-    }
-    for candidate in candidates_to_reuse.values():
-        candidates_by_url.setdefault(
-            candidate.normalized_source_url,
-            {
-                "name": candidate.name,
-                "headline": candidate.headline,
-                "about": candidate.about,
-                "source_url": candidate.source_url,
-                "consent_source": candidate.consent_source,
-                "skills": candidate.skills or [],
-                "normalized_source_url": candidate.normalized_source_url,
-                "current_company": candidate.current_company,
-                "current_role": candidate.current_role,
-                "total_experience_years": candidate.total_experience_years,
-                "work_location": candidate.work_location,
-                "employment_history": candidate.employment_history or [],
-            },
-        )
-
-    updated_candidates = []
-    for candidate_data in candidates_by_url.values():
-        candidate = Candidate.query.filter_by(
-            normalized_source_url=candidate_data["normalized_source_url"]
-        ).one_or_none()
+        relevant_urls.add(url)
+        candidate = Candidate.query.filter_by(linkedin_url=url).one_or_none()
         if candidate is None:
-            candidate = Candidate(
-                normalized_source_url=candidate_data["normalized_source_url"],
-                **{
-                    key: value
-                    for key, value in candidate_data.items()
-                    if key != "normalized_source_url"
-                },
-            )
+            candidate = Candidate(**candidate_data)
             db.session.add(candidate)
         else:
             for key, value in candidate_data.items():
-                if key != "normalized_source_url":
+                if key != "linkedin_url":
                     setattr(candidate, key, value)
         candidate.last_seen_at = datetime.now(timezone.utc)
-        db.session.flush()
-        updated_candidates.append((candidate, candidate_data))
+        db.session.commit()
 
-    db.session.commit()
-
-    existing_results = {
-        result.candidate_id: result
-        for result in SearchCandidate.query.filter_by(search_id=search.id).all()
+    # 2. Make sure every candidate relevant to this role has a current score:
+    # the ones just scraped, known ones met again in the results, and anyone
+    # already scored for the role whose profile changed since.
+    relevant_urls.update(normalize_source_url(url) for url in discovered_known_urls)
+    existing_scores = {
+        score.linkedin_url: score
+        for score in RoleScore.query.filter_by(role_query=role_query).all()
     }
-    results = []
-    total = len(updated_candidates)
-    for position, (candidate, candidate_data) in enumerate(updated_candidates, start=1):
-        candidate_payload = {
-            key: getattr(candidate, key)
-            for key in (
-                "name",
-                "headline",
-                "about",
-                "skills",
-                "current_role",
-                "current_company",
-                "total_experience_years",
-                "work_location",
-                "employment_history",
-            )
-        }
-        # name is shown to the recruiter but never affects the assessment.
-        assessed_payload = {
-            key: value for key, value in candidate_payload.items() if key != "name"
-        }
-        fingerprint = assessment_fingerprint(
-            criteria["technical_role"], assessed_payload
-        )
-        result = existing_results.get(candidate.id)
-        if result is not None and result.input_fingerprint == fingerprint:
-            results.append(result)
-            continue
+    relevant_urls.update(existing_scores)
+    candidates = (
+        Candidate.query.filter(Candidate.linkedin_url.in_(relevant_urls))
+        .order_by(Candidate.created_at.asc())
+        .all()
+        if relevant_urls
+        else []
+    )
+    candidates = [
+        candidate
+        for candidate in candidates
+        if profile_url_hash(candidate.linkedin_url) not in blocked_hashes
+    ]
 
+    pending = []
+    for candidate in candidates:
+        assessed_payload = {key: getattr(candidate, key) for key in ASSESSED_FIELDS}
+        fingerprint = assessment_fingerprint(role_query, assessed_payload)
+        score = existing_scores.get(candidate.linkedin_url)
+        if score is None or score.input_fingerprint != fingerprint:
+            pending.append((candidate, score, fingerprint, None))
+
+    # 3. People already stored from other searches (another role) who were
+    # never scored for this role: Gemini only, no LinkedIn visit. Capped per
+    # run, oldest-seen first; the rest are scored on later runs.
+    limit = max_stored_assessments_per_run()
+    stored = []
+    if limit:
+        # relevant_urls already holds everyone scored for this role.
+        query = Candidate.query
+        if relevant_urls:
+            query = query.filter(~Candidate.linkedin_url.in_(relevant_urls))
+        others = query.order_by(
+            Candidate.last_seen_at.asc(), Candidate.created_at.asc()
+        ).all()
+        stored = [
+            candidate
+            for candidate in others
+            if _location_matches(candidate.work_location, criteria["work_location"])
+            and profile_url_hash(candidate.linkedin_url) not in blocked_hashes
+        ][:limit]
+    for position, candidate in enumerate(stored, start=1):
+        assessed_payload = {key: getattr(candidate, key) for key in ASSESSED_FIELDS}
+        fingerprint = assessment_fingerprint(role_query, assessed_payload)
+        message = (
+            f"Scoring stored candidates for {role_query}: {position} of {len(stored)}"
+        )
+        pending.append((candidate, None, fingerprint, message))
+
+    scraped_total = sum(1 for item in pending if item[3] is None)
+    for position, (candidate, score, fingerprint, message) in enumerate(
+        pending, start=1
+    ):
         if on_progress:
-            on_progress(f"Assessing candidate {position} of {total} with Gemini")
-        assessment = assess_role_match(criteria["technical_role"], candidate_payload)
-        scores = score_candidate(candidate_data, criteria, assessment)
-        if result is None:
-            result = SearchCandidate(search_id=search.id, candidate_id=candidate.id)
-            db.session.add(result)
-        for key, value in scores.items():
-            setattr(result, key, value)
-        result.strengths = assessment["strengths"]
-        result.concerns = assessment["concerns"]
-        result.selection_reason = assessment["selection_reason"]
-        result.summary = assessment["summary"]
-        result.ai_score = assessment.get("score", assessment["role_match"])
-        result.ai_summary = assessment.get("ai_summary", assessment["summary"])
-        result.timeline_json = assessment.get(
+            on_progress(
+                message
+                or f"Assessing candidate {position} of {scraped_total} with Gemini"
+            )
+        candidate_payload = {
+            key: getattr(candidate, key) for key in ("name", *ASSESSED_FIELDS)
+        }
+        assessment = assess_role_match(search.technical_role, candidate_payload)
+        if score is None:
+            score = RoleScore(linkedin_url=candidate.linkedin_url, role_query=role_query)
+            db.session.add(score)
+        score.ai_score = (
+            assessment["score"] if "score" in assessment else assessment["role_match"]
+        )
+        score.ai_summary = assessment.get("ai_summary", assessment.get("summary", ""))
+        score.strengths = assessment.get("strengths", [])
+        score.concerns = assessment.get("concerns", [])
+        score.selection_reason = assessment.get("selection_reason", "")
+        score.timeline_json = assessment.get(
             "timeline_json", candidate.employment_history or []
         )
-        result.input_fingerprint = fingerprint
-        result.assessed_at = datetime.now(timezone.utc)
+        score.input_fingerprint = fingerprint
+        score.assessed_at = datetime.now(timezone.utc)
         # Commit each assessment so a Gemini failure later in the run keeps
         # the work already done; the next run skips these candidates.
         db.session.commit()
-        results.append(result)
 
     search.last_run_at = datetime.now(timezone.utc)
     db.session.commit()
 
-    return sorted(results, key=lambda item: item.final_score, reverse=True)
+    return search_results(search)
 
 
-def serialize_result(result):
-    candidate = result.candidate
+def min_role_fit():
+    """MIN_ROLE_FIT: results hide people Gemini rates below this for the role.
+
+    Hidden people stay stored, so the scraper still skips them and they can be
+    scored for other roles.
+    """
+    raw = os.getenv("MIN_ROLE_FIT", "").strip()
+    try:
+        return max(0, min(int(raw), 100))
+    except ValueError:
+        return 50
+
+
+def hidden_count(search):
+    """People scored for the search's role but below the role-fit cutoff."""
+    return RoleScore.query.filter(
+        RoleScore.role_query == normalize_role_query(search.technical_role),
+        RoleScore.ai_score < min_role_fit(),
+    ).count()
+
+
+def search_results(search, include_hidden=False):
+    """People scored for the search's role, ranked for its criteria.
+
+    Role fit below MIN_ROLE_FIT is left out unless include_hidden is set.
+    """
+    criteria = search_criteria(search)
+    query = RoleScore.query.join(Candidate).filter(
+        RoleScore.role_query == normalize_role_query(search.technical_role)
+    )
+    if not include_hidden:
+        query = query.filter(RoleScore.ai_score >= min_role_fit())
+    scores = query.all()
+    results = [serialize_result(score.candidate, score, criteria) for score in scores]
+    results.sort(
+        key=lambda item: (item["final_score"], item["role_match"]), reverse=True
+    )
+    return results
+
+
+def serialize_candidate(candidate):
     return {
         "candidate_id": candidate.id,
-        "name": candidate.name,
-        "headline": candidate.headline,
-        "about": candidate.about,
-        "source_url": candidate.source_url,
-        "consent_source": candidate.consent_source,
-        "skills": candidate.skills,
-        "current_company": candidate.current_company,
-        "current_role": candidate.current_role,
-        "total_experience_years": candidate.total_experience_years,
-        "work_location": candidate.work_location,
-        "employment_history": candidate.employment_history,
+        **{key: getattr(candidate, key) for key in CANDIDATE_FIELDS},
+        "skills": candidate.skills or [],
+        "employment_history": candidate.employment_history or [],
         "last_seen_at": candidate.last_seen_at.isoformat(),
-        "role_match": result.role_match,
-        "experience_match": result.experience_match,
-        "location_match": result.location_match,
-        "final_score": result.final_score,
-        "recommendation": result.recommendation,
-        "strengths": result.strengths,
-        "concerns": result.concerns,
-        "selection_reason": result.selection_reason,
-        "summary": result.summary,
-        "ai_score": result.ai_score,
-        "ai_summary": result.ai_summary,
-        "timeline_json": result.timeline_json,
+    }
+
+
+def serialize_score(candidate, score, criteria):
+    """The score fields of one role assessment, measured against criteria."""
+    scores = score_candidate(
+        {
+            "total_experience_years": candidate.total_experience_years,
+            "work_location": candidate.work_location,
+        },
+        criteria,
+        {"role_match": score.ai_score},
+    )
+    return {
+        **scores,
+        "role_query": score.role_query,
+        "strengths": score.strengths or [],
+        "concerns": score.concerns or [],
+        "selection_reason": score.selection_reason or "",
+        "summary": score.ai_summary,
+        "ai_score": score.ai_score,
+        "ai_summary": score.ai_summary,
+        "timeline_json": score.timeline_json or [],
+        "assessed_at": score.assessed_at.isoformat() if score.assessed_at else None,
+    }
+
+
+def serialize_result(candidate, score, criteria):
+    return {
+        **serialize_candidate(candidate),
+        **serialize_score(candidate, score, criteria),
     }

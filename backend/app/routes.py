@@ -4,7 +4,9 @@ import os
 from flask import Blueprint, current_app, jsonify, request
 
 from .extensions import db
-from .models import BlockedProfile, Candidate, Search, SearchCandidate, SearchRun
+from sqlalchemy import func, inspect, text
+
+from .models import BlockedProfile, Candidate, RoleScore, Search, SearchRun
 from .services.privacy import remove_candidate_artifacts
 from .services.runs import (
     enqueue_search_run,
@@ -12,10 +14,17 @@ from .services.runs import (
     serialize_run,
     verification_pending,
 )
+from .services.scraper_status import scraper_status
 from .services.search import (
     get_or_create_search,
+    normalize_role_query,
     profile_url_hash,
-    serialize_result,
+    search_criteria,
+    search_results,
+    hidden_count,
+    min_role_fit,
+    serialize_candidate,
+    serialize_score,
     validate_criteria,
 )
 
@@ -36,12 +45,6 @@ def _authorize_internal_request():
     return None
 
 
-def _search_results(search):
-    results = SearchCandidate.query.filter_by(search_id=search.id).all()
-    results.sort(key=lambda result: result.final_score, reverse=True)
-    return [serialize_result(result) for result in results]
-
-
 @api.post("/search")
 def create_search():
     return _run_search_request()
@@ -55,14 +58,6 @@ def internal_search():
     return _run_search_request()
 
 
-def _criteria(search):
-    return {
-        "technical_role": search.technical_role,
-        "minimum_experience": search.minimum_experience,
-        "work_location": search.work_location,
-    }
-
-
 def _run_search_request():
     try:
         criteria = validate_criteria(request.get_json(silent=True))
@@ -74,7 +69,7 @@ def _run_search_request():
         run, _ = enqueue_search_run(current_app._get_current_object(), search)
     except Exception:
         db.session.rollback()
-        api.logger.exception("Could not start the candidate search.")
+        current_app.logger.exception("Could not start the candidate search.")
         return _error("Could not start the candidate search.", 500)
 
     # The scrape runs in the background; clients poll
@@ -86,11 +81,19 @@ def _run_search_request():
                 "search_id": search.id,
                 "criteria": criteria,
                 "run": serialize_run(run),
-                "candidates": _search_results(search),
+                **_results(search),
             }
         ),
         status_code,
     )
+
+
+def _results(search, include_hidden=False):
+    return {
+        "candidates": search_results(search, include_hidden),
+        "hidden_count": hidden_count(search),
+        "min_role_fit": min_role_fit(),
+    }
 
 
 @api.get("/search/<search_id>/candidates")
@@ -101,11 +104,69 @@ def get_search_candidates(search_id):
     return jsonify(
         {
             "search_id": search.id,
-            "criteria": _criteria(search),
+            "criteria": search_criteria(search),
             "run": serialize_run(latest_run(search.id)),
-            "candidates": _search_results(search),
+            **_results(search, request.args.get("include_hidden") == "1"),
         }
     )
+
+
+@api.get("/searches")
+def list_searches():
+    searches = (
+        Search.query.order_by(
+            func.coalesce(Search.last_run_at, Search.created_at).desc()
+        )
+        .limit(20)
+        .all()
+    )
+    counts = dict(
+        RoleScore.query.with_entities(RoleScore.role_query, func.count())
+        .filter(RoleScore.ai_score >= min_role_fit())
+        .group_by(RoleScore.role_query)
+        .all()
+    )
+    return jsonify(
+        {
+            "searches": [
+                {
+                    "search_id": search.id,
+                    "criteria": search_criteria(search),
+                    "created_at": search.created_at.isoformat(),
+                    "last_run_at": (
+                        search.last_run_at.isoformat() if search.last_run_at else None
+                    ),
+                    "candidate_count": counts.get(
+                        normalize_role_query(search.technical_role), 0
+                    ),
+                    "run": serialize_run(latest_run(search.id)),
+                }
+                for search in searches
+            ]
+        }
+    )
+
+
+@api.get("/scraper/status")
+def get_scraper_status():
+    return jsonify(scraper_status(verification_pending()))
+
+
+def _search_for_role(role_query):
+    """The most recently run saved search for a role, if any."""
+    matches = [
+        search
+        for search in Search.query.order_by(
+            func.coalesce(Search.last_run_at, Search.created_at).desc()
+        ).all()
+        if normalize_role_query(search.technical_role) == role_query
+    ]
+    return matches[0] if matches else None
+
+
+def _search_id_for_role(role_query):
+    search = _search_for_role(role_query)
+    return search.id if search else None
 
 
 @api.get("/candidates/<candidate_id>")
@@ -114,62 +175,60 @@ def get_candidate(candidate_id):
     if candidate is None:
         return _error("Candidate not found.", 404)
 
-    latest_result = (
-        SearchCandidate.query.join(Search)
-        .filter(SearchCandidate.candidate_id == candidate.id)
-        .order_by(Search.last_run_at.desc(), Search.created_at.desc())
-        .first()
+    scores = sorted(
+        candidate.role_scores, key=lambda score: score.assessed_at, reverse=True
     )
+    # Show the score for the search the recruiter came from; otherwise the
+    # most recent assessment.
+    search = None
+    shown = None
+    search_id = request.args.get("search_id")
+    if search_id:
+        search = db.session.get(Search, search_id)
+        if search is not None:
+            role_query = normalize_role_query(search.technical_role)
+            shown = next((s for s in scores if s.role_query == role_query), None)
+    if shown is None and scores:
+        shown = scores[0]
+        search = _search_for_role(shown.role_query)
 
-    details = {
-        "candidate_id": candidate.id,
-        "name": candidate.name,
-        "headline": candidate.headline,
-        "about": candidate.about,
-        "source_url": candidate.source_url,
-        "consent_source": candidate.consent_source,
-        "skills": candidate.skills or [],
-        "current_company": candidate.current_company,
-        "current_role": candidate.current_role,
-        "total_experience_years": candidate.total_experience_years,
-        "work_location": candidate.work_location,
-        "employment_history": candidate.employment_history,
-        "last_seen_at": candidate.last_seen_at.isoformat(),
-    }
-    if latest_result:
-        details.update(
-            {
-                "final_score": latest_result.final_score,
-                "recommendation": latest_result.recommendation,
-                "role_match": latest_result.role_match,
-                "experience_match": latest_result.experience_match,
-                "location_match": latest_result.location_match,
-                "summary": latest_result.summary,
-                "ai_score": latest_result.ai_score,
-                "ai_summary": latest_result.ai_summary,
-                "timeline_json": latest_result.timeline_json,
-                "strengths": latest_result.strengths,
-                "concerns": latest_result.concerns,
-                "selection_reason": latest_result.selection_reason,
-            }
-        )
+    details = serialize_candidate(candidate)
+    if shown is not None and search is not None:
+        details.update(serialize_score(candidate, shown, search_criteria(search)))
+        details["search_id"] = search.id
+        details["search_criteria"] = search_criteria(search)
     else:
         details.update(
             {
                 "final_score": None,
                 "recommendation": None,
-                "role_match": None,
+                "role_match": shown.ai_score if shown else None,
                 "experience_match": None,
                 "location_match": None,
-                "summary": "",
-                "ai_score": None,
-                "ai_summary": "",
-                "timeline_json": [],
-                "strengths": [],
-                "concerns": [],
-                "selection_reason": "",
+                "role_query": shown.role_query if shown else None,
+                "summary": shown.ai_summary if shown else "",
+                "ai_score": shown.ai_score if shown else None,
+                "ai_summary": shown.ai_summary if shown else "",
+                "timeline_json": (shown.timeline_json or []) if shown else [],
+                "strengths": (shown.strengths or []) if shown else [],
+                "concerns": (shown.concerns or []) if shown else [],
+                "selection_reason": (shown.selection_reason or "") if shown else "",
+                "assessed_at": shown.assessed_at.isoformat() if shown else None,
+                "search_id": None,
+                "search_criteria": None,
             }
         )
+    details["other_roles"] = [
+        {
+            "role_query": score.role_query,
+            "ai_score": score.ai_score,
+            "ai_summary": score.ai_summary,
+            "assessed_at": score.assessed_at.isoformat(),
+            "search_id": _search_id_for_role(score.role_query),
+        }
+        for score in scores
+        if shown is None or score.role_query != shown.role_query
+    ]
 
     return jsonify({"candidate": details})
 
@@ -213,14 +272,20 @@ def delete_candidate(candidate_id):
         return _error("Candidate not found.", 404)
 
     try:
-        remove_candidate_artifacts(candidate.normalized_source_url)
+        remove_candidate_artifacts(candidate.linkedin_url)
     except (OSError, ValueError):
-        api.logger.exception("Could not remove generated candidate artifacts.")
+        current_app.logger.exception("Could not remove generated candidate artifacts.")
         return _error("Could not remove candidate data from generated files.", 500)
 
-    url_hash = profile_url_hash(candidate.normalized_source_url)
+    url_hash = profile_url_hash(candidate.linkedin_url)
     if db.session.get(BlockedProfile, url_hash) is None:
         db.session.add(BlockedProfile(url_hash=url_hash))
+    # Old per-search scores kept by migration 003, on databases that have it.
+    if inspect(db.engine).has_table("search_candidates_archive"):
+        db.session.execute(
+            text("DELETE FROM search_candidates_archive WHERE candidate_id = :id"),
+            {"id": candidate.id},
+        )
     db.session.delete(candidate)
     db.session.commit()
     return jsonify({"deleted": True, "candidate_id": candidate_id})
