@@ -291,10 +291,46 @@ class SearchServiceTests(unittest.TestCase):
         self.assertEqual([c["name"] for c in body["candidates"]], ["Kept"])
         self.assertIn(blocked_hash, source.call_args.args[2])
 
-    def test_verification_stops_run_and_pauses_daily_searches(self):
+    def test_member_ids_are_stored_and_offered_as_known_urls(self):
+        from app.services.search import member_id_url
+
         app = create_app(TEST_CONFIG)
+        member = "ACwAAFakeMemberIdForTests0123456789"
+        record = {**make_candidate("member"), "linkedin_member_id": member}
+        with app.test_client() as client, patch(
+            "app.services.search.assess_role_match", return_value=ASSESSMENT
+        ):
+            with patch("app.services.search.search_candidates", return_value=[record]):
+                first = client.post("/api/search", json=PAYLOAD).get_json()
+            with patch(
+                "app.services.search.search_candidates",
+                return_value={"candidates": [], "known_profile_urls": [member_id_url(member)]},
+            ) as source:
+                again = client.post("/api/search", json=PAYLOAD).get_json()
+        self.assertIn(member_id_url(member), source.call_args.args[1])
+        self.assertEqual(again["run"]["status"], "completed")
+        self.assertEqual(len(again["candidates"]), 1)
+
+        with app.app_context():
+            stored = Candidate.query.one()
+            self.assertEqual(stored.linkedin_member_id, member)
         with app.test_client() as client, patch.dict(
             os.environ, {"INTERNAL_API_TOKEN": "test-token"}
+        ), patch("app.routes.remove_candidate_artifacts"):
+            client.delete(
+                f"/api/internal/candidates/{stored.id}",
+                headers={"Authorization": "Bearer test-token"},
+            )
+        with app.app_context():
+            hashes = {row.url_hash for row in BlockedProfile.query.all()}
+        self.assertIn(profile_url_hash(member_id_url(member)), hashes)
+
+    def test_verification_stops_run_and_pauses_daily_searches(self):
+        app = create_app(TEST_CONFIG)
+        # Only the Playwright scraper logs in, so only it can be stopped by a check.
+        with app.test_client() as client, patch.dict(
+            os.environ,
+            {"INTERNAL_API_TOKEN": "test-token", "CANDIDATE_SOURCE": "linkedin_scraper"},
         ), patch(
             "app.services.search.search_candidates",
             side_effect=VerificationRequiredError("LinkedIn asked for phone verification."),
@@ -466,7 +502,9 @@ class SearchServiceTests(unittest.TestCase):
         app = create_app(TEST_CONFIG)
         with tempfile.TemporaryDirectory() as directory, patch.object(
             scraper_status, "OUTPUT_DIR", Path(directory)
-        ), patch.dict(os.environ, {"MAX_PROFILES_PER_RUN": "5"}), app.test_client() as client:
+        ), patch.dict(
+            os.environ, {"MAX_PROFILES_PER_RUN": "5", "CANDIDATE_SOURCE": "linkedin_scraper"}
+        ), app.test_client() as client:
             state = Path(directory) / "scrape-daily-limit.json"
             state.write_text(
                 json.dumps({"date": date.today().isoformat(),
@@ -488,7 +526,7 @@ class SearchServiceTests(unittest.TestCase):
         self.assertEqual(stale["profiles_used_today"], 0)
 
     def test_backend_daily_limit_matches_scraper(self):
-        root = str(Path(__file__).resolve().parents[2])
+        root = str(Path(__file__).resolve().parents[2] / "scraper")
         sys.path.insert(0, root)
         try:
             import search as scraper

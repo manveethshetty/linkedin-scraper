@@ -54,9 +54,16 @@ export function locationLabel(location) {
   return location === 'Both' ? 'Mangaluru or Udupi' : location;
 }
 
-/** "data analyst" -> "Data analyst" for role_query keys. */
+const ACRONYMS = new Set(['qa', 'ai', 'ui', 'ux', 'hr', 'it', 'ml', 'sql', 'sde', 'devops', 'seo', 'bi', 'erp', 'sap', 'ios', 'api']);
+const SPECIAL = { devops: 'DevOps', ios: 'iOS' };
+
+/** "qa engineer" -> "QA Engineer" for role_query keys. */
 export function roleLabel(roleQuery) {
-  return roleQuery ? roleQuery.charAt(0).toUpperCase() + roleQuery.slice(1) : '';
+  if (!roleQuery) return '';
+  return roleQuery
+    .split(' ')
+    .map((word) => SPECIAL[word] || (ACRONYMS.has(word) ? word.toUpperCase() : word.charAt(0).toUpperCase() + word.slice(1)))
+    .join(' ');
 }
 
 /**
@@ -121,4 +128,26 @@ export function rescore(candidate, minimumYears) {
     final_score: finalScore,
     recommendation: recommendationFor(finalScore),
   };
+}
+
+/** 102 seconds -> "1m 42s"; 8 -> "8s". */
+export function formatDuration(totalSeconds) {
+  if (totalSeconds == null || !Number.isFinite(totalSeconds)) return '';
+  const seconds = Math.max(0, Math.round(totalSeconds));
+  const minutes = Math.floor(seconds / 60);
+  if (!minutes) return `${seconds}s`;
+  const hours = Math.floor(minutes / 60);
+  if (hours) return `${hours}h ${minutes % 60}m`;
+  return `${minutes}m ${String(seconds % 60).padStart(2, '0')}s`;
+}
+
+/** Seconds between two ISO times (the second defaults to now). */
+export function secondsBetween(startIso, endIso, now = Date.now()) {
+  if (!startIso) return null;
+  const end = endIso ? new Date(endIso).getTime() : now;
+  return (end - new Date(startIso).getTime()) / 1000;
+}
+
+export function plural(count, one, many = `${one}s`) {
+  return `${count} ${count === 1 ? one : many}`;
 }

@@ -1,9 +1,10 @@
 """Background execution of saved searches.
 
-A scrape is paced like a person browsing and can take well over 30 minutes,
-so HTTP requests only queue a SearchRun and return. One worker thread runs
-the queue in order, so this process never drives two browsers at once
-(search.py also holds a machine-wide lock).
+Searches can take minutes (API sources) or well over 30 minutes (the paced
+Playwright scraper), so HTTP requests only queue a SearchRun and return. One
+worker thread runs the queue in order, so this process never drives two
+browsers or two paid API runs at once (search.py also holds a machine-wide
+lock).
 """
 
 import logging
@@ -13,7 +14,12 @@ from datetime import datetime, timezone
 
 from ..extensions import db
 from ..models import SearchRun
-from .candidate_source import CandidateSourceError, VerificationRequiredError
+from .candidate_source import (
+    CandidateSourceError,
+    VerificationRequiredError,
+    candidate_source_name,
+    uses_linkedin_account,
+)
 from .gemini import GeminiServiceError
 from .search import CandidateDataError, execute_saved_search
 
@@ -22,6 +28,19 @@ logger = logging.getLogger(__name__)
 _queue = queue.Queue()
 _worker = None
 _worker_lock = threading.Lock()
+
+# Live progress per run, kept in memory: one worker in this process updates
+# it and the polling requests read it. Lost on restart, which only costs the
+# percentage display (runs left running are failed at startup anyway).
+_progress = {}
+_progress_lock = threading.Lock()
+
+# Share of the progress bar each stage fills, in run order.
+STAGES = (
+    ("search", 0, 20),   # reading search result pages
+    ("fetch", 20, 45),   # fetching full profiles of new people
+    ("assess", 45, 99),  # Gemini assessing each candidate for the role
+)
 
 # Copies of login.CAPTCHA_WAITING_MESSAGE and login.CAPTCHA_WAIT_MINUTES (the
 # scraper is not importable from here); a test keeps them the same.
@@ -48,6 +67,41 @@ def _waiting_for(run):
     return None
 
 
+def _stage_fraction(entry):
+    done, total = entry.get("done"), entry.get("total")
+    if isinstance(total, int) and total > 0 and isinstance(done, int):
+        return max(0.0, min(1.0, done / total))
+    if entry["stage"] == "search" and isinstance(done, int):
+        # Pages read so far; the number of pages is not known in advance.
+        return 1 - 0.5 ** max(done, 0)
+    return 0.4  # waiting on a batch whose size or end is unknown
+
+
+def run_progress(run):
+    """{"stage", "done", "total", "percent", "stats"} for the results page."""
+    if run is None:
+        return None
+    with _progress_lock:
+        entry = dict(_progress.get(run.id) or {})
+        entry["stats"] = dict(entry.get("stats") or {})
+    stats = entry["stats"]
+    if run.status == "completed":
+        return {"stage": "done", "done": None, "total": None, "percent": 100, "stats": stats}
+    if run.status == "queued":
+        return {"stage": "queued", "done": None, "total": None, "percent": 0, "stats": stats}
+    if run.status != "running":
+        return {"stage": entry.get("stage"), "done": entry.get("done"),
+                "total": entry.get("total"), "percent": None, "stats": stats}
+    stage = entry.get("stage")
+    bounds = {name: (start, end) for name, start, end in STAGES}
+    if stage not in bounds:
+        return {"stage": "search", "done": None, "total": None, "percent": 2, "stats": stats}
+    start, end = bounds[stage]
+    percent = round(start + (end - start) * _stage_fraction(entry))
+    return {"stage": stage, "done": entry.get("done"), "total": entry.get("total"),
+            "percent": percent, "stats": stats}
+
+
 def serialize_run(run):
     if run is None:
         return None
@@ -61,6 +115,7 @@ def serialize_run(run):
         "finished_at": run.finished_at.isoformat() if run.finished_at else None,
         "waiting_for": _waiting_for(run),
         "captcha_wait_minutes": CAPTCHA_WAIT_MINUTES,
+        "progress": run_progress(run),
     }
 
 
@@ -84,7 +139,13 @@ def active_run(search_id):
 
 
 def verification_pending():
-    """True while the most recent finished run stopped for LinkedIn verification."""
+    """True while the most recent finished run stopped for LinkedIn verification.
+
+    Only the Playwright scraper logs in to LinkedIn; with an API source an
+    old verification stop no longer blocks anything.
+    """
+    if not uses_linkedin_account():
+        return False
     last_finished = (
         SearchRun.query.filter(~SearchRun.status.in_(SearchRun.ACTIVE_STATUSES))
         .order_by(SearchRun.finished_at.desc(), SearchRun.created_at.desc())
@@ -147,11 +208,34 @@ def _worker_loop(app):
             _queue.task_done()
 
 
-def _set_message(run_id, message):
+def report_progress(run_id, message=None, stage=None, done=None, total=None, stats=None):
+    """Record where a run is: stage ("search", "fetch", "assess"), counts, stats."""
+    with _progress_lock:
+        entry = _progress.setdefault(run_id, {"stats": {}})
+        if stage is not None:
+            entry.update(stage=stage, done=done, total=total)
+        if stats:
+            entry["stats"].update(stats)
+
+
+def _set_message(run_id, message, **details):
+    if details:
+        report_progress(run_id, message, **details)
     run = db.session.get(SearchRun, run_id)
-    if run is not None and run.status == "running":
+    if run is not None and run.status == "running" and message:
         run.message = message[:500]
         db.session.commit()
+
+
+def _starting_message():
+    try:
+        name = candidate_source_name()
+    except CandidateSourceError:
+        return "Starting the candidate search"
+    return {
+        "apify": "Starting the candidate search (Apify)",
+        "linkedin_master": "Starting the candidate search (LinkedIn Master API)",
+    }.get(name, "Starting the LinkedIn scraper")
 
 
 def process_run(app, run_id):
@@ -161,13 +245,16 @@ def process_run(app, run_id):
             return
         run.status = "running"
         run.started_at = _now()
-        run.message = "Starting the LinkedIn scraper"
+        run.message = _starting_message()
+        with _progress_lock:
+            _progress[run_id] = {"stage": "search", "done": 0, "total": None, "stats": {}}
         db.session.commit()
 
         status, message, candidate_count = "failed", None, None
         try:
             results = execute_saved_search(
-                run.search, on_progress=lambda text: _set_message(run_id, text)
+                run.search,
+                on_progress=lambda text=None, **details: _set_message(run_id, text, **details),
             )
             status = "completed"
             candidate_count = len(results)

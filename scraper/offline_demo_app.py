@@ -1,6 +1,6 @@
 """Local frontend for watching the offline Playwright scraper demo.
 
-Run: python offline_demo_app.py
+Run: python scraper/offline_demo_app.py
 Open: http://127.0.0.1:8765
 """
 
@@ -14,7 +14,7 @@ from pathlib import Path
 from flask import Flask, jsonify, render_template_string, request, send_file
 
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 OUTPUT_ROOT = (ROOT / "output").resolve()
 app = Flask(__name__)
 lock = threading.Lock()
@@ -121,7 +121,7 @@ def start_run():
     if isinstance(experience, bool) or not isinstance(experience, (int, float)) or not math.isfinite(experience) or not 0 <= experience <= 50:
         return jsonify(error="Enter experience between 0 and 50 years."), 400
     command = [
-        sys.executable, "-u", str(ROOT / "offline_scraper_demo.py"),
+        sys.executable, "-u", str(ROOT / "scraper" / "offline_scraper_demo.py"),
         "--role", role.strip(), "--location", location,
         "--experience", str(experience), "--visible",
     ]

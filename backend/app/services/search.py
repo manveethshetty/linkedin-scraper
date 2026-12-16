@@ -103,6 +103,21 @@ def normalize_source_url(source_url):
     return urlunsplit((scheme, netloc, path, "", ""))
 
 
+MEMBER_ID_PATTERN = re.compile(r"^AC[A-Za-z0-9_-]{20,}$")
+
+
+def linkedin_member_id(value):
+    """LinkedIn's internal member id ("ACwAA..."), or None."""
+    if isinstance(value, str) and MEMBER_ID_PATTERN.match(value.strip()):
+        return value.strip()
+    return None
+
+
+def member_id_url(member_id):
+    """The normalized profile URL that search APIs give for a member id."""
+    return normalize_source_url(f"https://www.linkedin.com/in/{member_id}")
+
+
 def profile_url_hash(profile_url):
     """SHA-256 of the normalized URL; search.py computes the same value."""
     return hashlib.sha256(
@@ -348,12 +363,17 @@ def execute_saved_search(search, on_progress=None):
     criteria = search_criteria(search)
     role_query = normalize_role_query(search.technical_role)
 
-    known_profile_urls = [
-        profile_url
-        for (profile_url,) in Candidate.query.with_entities(
-            Candidate.linkedin_url
-        ).all()
-    ]
+    known_profile_urls = []
+    public_url_for_member_url = {}
+    for profile_url, member_id in Candidate.query.with_entities(
+        Candidate.linkedin_url, Candidate.linkedin_member_id
+    ).all():
+        known_profile_urls.append(profile_url)
+        if member_id:
+            # API searches name people by member id; both forms mean "stored".
+            member_url = member_id_url(member_id)
+            known_profile_urls.append(member_url)
+            public_url_for_member_url[member_url] = profile_url
     blocked_hashes = {
         url_hash for (url_hash,) in BlockedProfile.query.with_entities(
             BlockedProfile.url_hash
@@ -387,7 +407,10 @@ def execute_saved_search(search, on_progress=None):
     for record in supplied_records:
         candidate_data = normalize_candidate(record)
         url = candidate_data["linkedin_url"]
-        if profile_url_hash(url) in blocked_hashes:
+        member_id = linkedin_member_id(record.get("linkedin_member_id"))
+        if profile_url_hash(url) in blocked_hashes or (
+            member_id and profile_url_hash(member_id_url(member_id)) in blocked_hashes
+        ):
             continue
         relevant_urls.add(url)
         candidate = Candidate.query.filter_by(linkedin_url=url).one_or_none()
@@ -398,13 +421,17 @@ def execute_saved_search(search, on_progress=None):
             for key, value in candidate_data.items():
                 if key != "linkedin_url":
                     setattr(candidate, key, value)
+        if member_id:
+            candidate.linkedin_member_id = member_id
         candidate.last_seen_at = datetime.now(timezone.utc)
         db.session.commit()
 
     # 2. Make sure every candidate relevant to this role has a current score:
     # the ones just scraped, known ones met again in the results, and anyone
     # already scored for the role whose profile changed since.
-    relevant_urls.update(normalize_source_url(url) for url in discovered_known_urls)
+    for url in discovered_known_urls:
+        url = normalize_source_url(url)
+        relevant_urls.add(public_url_for_member_url.get(url, url))
     existing_scores = {
         score.linkedin_url: score
         for score in RoleScore.query.filter_by(role_query=role_query).all()
@@ -459,13 +486,20 @@ def execute_saved_search(search, on_progress=None):
         pending.append((candidate, None, fingerprint, message))
 
     scraped_total = sum(1 for item in pending if item[3] is None)
+    if on_progress and not pending:
+        on_progress("Everyone is already assessed for this role",
+                    stage="assess", done=0, total=0, stats={"assessed": 0})
     for position, (candidate, score, fingerprint, message) in enumerate(
         pending, start=1
     ):
         if on_progress:
             on_progress(
                 message
-                or f"Assessing candidate {position} of {scraped_total} with Gemini"
+                or f"Assessing candidate {position} of {scraped_total} with Gemini",
+                stage="assess",
+                done=position - 1,
+                total=len(pending),
+                stats={"current_name": candidate.name},
             )
         candidate_payload = {
             key: getattr(candidate, key) for key in ("name", *ASSESSED_FIELDS)
@@ -489,6 +523,9 @@ def execute_saved_search(search, on_progress=None):
         # Commit each assessment so a Gemini failure later in the run keeps
         # the work already done; the next run skips these candidates.
         db.session.commit()
+        if on_progress:
+            on_progress(None, stage="assess", done=position, total=len(pending),
+                        stats={"assessed": position})
 
     search.last_run_at = datetime.now(timezone.utc)
     db.session.commit()

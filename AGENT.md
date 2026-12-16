@@ -6,7 +6,7 @@ This repository is a full-stack recruiting application:
 
 - `frontend/` is a React 19 + Vite application for search criteria and the candidate dashboard.
 - `backend/` contains the Flask API, SQLAlchemy models, and candidate/search services.
-- `search.py` is the legacy standalone scraper entry point.
+- `scraper/search.py` is the legacy standalone scraper entry point. It logs in with our own LinkedIn account, which LinkedIn flagged, so it only runs with `CANDIDATE_SOURCE=linkedin_scraper`. By default candidates come from APIs that use no LinkedIn account (`backend/app/services/api_source.py`: Apify, with the LinkedIn Master API on RapidAPI as backup).
 - The target workflow is: frontend search criteria -> n8n webhook or daily schedule -> ingestion service -> PostgreSQL and append-only daily CSV backup -> n8n/Gemini assessment -> PostgreSQL update -> frontend candidate dashboard.
 - n8n orchestrates ingestion and scheduled daily work; keep application logic and persistence in the appropriate service rather than duplicating it in workflows.
 - `n8n/search-webhook-workflow.json` forwards frontend searches to protected `POST /api/internal/search`; `n8n/daily-search-workflow.json` triggers protected `POST /api/internal/daily-search` daily. Both backend endpoints require `Authorization: Bearer <INTERNAL_API_TOKEN>`.

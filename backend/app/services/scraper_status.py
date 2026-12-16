@@ -1,7 +1,7 @@
-"""Today's LinkedIn usage, read from the scraper's own state file.
+"""Today's profile usage: the scraper's state file, or the API sources'.
 
-Only the date and the number of visited profiles are read; the URLs in the
-file are never returned.
+Only the date and the number of profiles are read; the URLs in the
+scraper's file are never returned.
 """
 
 import json
@@ -25,6 +25,13 @@ def per_run_limit():
 
 
 def profiles_used_today():
+    from .candidate_source import uses_linkedin_account
+
+    if not uses_linkedin_account():
+        # API sources count the full profiles they fetched (api_source.py).
+        from .api_source import profiles_used_today as api_profiles_used_today
+
+        return api_profiles_used_today()
     path = OUTPUT_DIR / "scrape-daily-limit.json"
     today = date.today().isoformat()
     try:

@@ -29,7 +29,7 @@ DEFAULT_CRITERIA = {
     "minimum_experience": 2,
     "work_location": "Mangaluru",
 }
-OUTPUT_DIR = Path(__file__).resolve().parent / "output"
+OUTPUT_DIR = Path(__file__).resolve().parents[1] / "output"
 DAILY_PROFILE_LIMIT = 50
 MID_RUN_BREAK_AFTER = 24
 MAX_CONSECUTIVE_PROFILE_FAILURES = 3

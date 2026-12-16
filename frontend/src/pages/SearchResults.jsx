@@ -3,12 +3,20 @@ import { Link, useParams } from 'react-router-dom';
 import { apiRequest, submitSearch } from '../api.js';
 import {
   ArrowLeftIcon,
+  ArrowRightIcon,
+  Avatar,
+  BriefcaseIcon,
+  BuildingIcon,
+  MapPinIcon,
+  RecommendationTag,
   RefreshIcon,
   ScoreBreakdown,
-  ScoreTile,
+  ScoreRing,
   SkillChips,
   StatusBadge,
+  UsersIcon,
 } from '../components.jsx';
+import RunTracker, { RunProblem } from '../RunTracker.jsx';
 import {
   ACTIVE_STATUSES,
   formatYears,
@@ -18,98 +26,75 @@ import {
   rescore,
 } from '../format.js';
 
-const POLL_INTERVAL_MS = 5000;
+const POLL_INTERVAL_MS = 3000;
 // Only the best are listed at first; "Show more" adds this many at a time.
 const RESULTS_PAGE = 100;
 
-function CandidateCard({ candidate, searchId, years, minRoleFit }) {
+function CandidateCard({ candidate, rank, searchId, years, minRoleFit, index }) {
   return (
-    <li>
+    <li className="candidate-item" style={{ '--stagger': Math.min(index, 12) }}>
       <Link
-        className="candidate-card panel"
+        className="candidate-card"
         to={`/candidates/${candidate.candidate_id}?search=${searchId}&years=${years}`}
       >
+        <span className="rank" aria-label={`Rank ${rank}`}>{rank}</span>
         <div className="card-person">
-          <span className="avatar" aria-hidden="true">{initials(candidate.name)}</span>
+          <Avatar name={candidate.name} initials={initials(candidate.name)} />
           <div className="card-heading">
-            <h2>{candidate.name}</h2>
+            <div className="card-title">
+              <h2>{candidate.name}</h2>
+              <RecommendationTag score={candidate.final_score}>{candidate.recommendation}</RecommendationTag>
+              {candidate.role_match < minRoleFit && (
+                <span className="low-fit-tag">Below role fit {minRoleFit}</span>
+              )}
+            </div>
             <p className="card-role">
-              {candidate.current_role || candidate.headline || 'Role not stated'}
-              {candidate.current_company && <span> · {candidate.current_company}</span>}
+              <BriefcaseIcon className="icon icon-sm" />
+              <span>
+                {candidate.current_role || candidate.headline || 'Role not stated'}
+                {candidate.current_company && <span className="muted"> at {candidate.current_company}</span>}
+              </span>
             </p>
             <p className="card-facts">
-              <span>{candidate.work_location || 'Location not stated'}</span>
-              <span>{formatYears(candidate.total_experience_years)}</span>
+              <span><MapPinIcon className="icon icon-xs" /> {candidate.work_location || 'Location not stated'}</span>
+              <span><BuildingIcon className="icon icon-xs" /> {formatYears(candidate.total_experience_years)}</span>
             </p>
-            {candidate.role_match < minRoleFit && (
-              <p className="low-fit-tag">Below role fit {minRoleFit}</p>
-            )}
             <SkillChips skills={candidate.skills} limit={5} />
           </div>
         </div>
         <div className="card-score">
-          <ScoreTile score={candidate.final_score} label={candidate.recommendation} />
+          <ScoreRing score={candidate.final_score} size={76} stroke={7} caption="match" label={`Match score ${candidate.final_score} of 100`} />
           <ScoreBreakdown candidate={candidate} compact />
         </div>
+        <ArrowRightIcon className="icon card-arrow" />
       </Link>
     </li>
   );
 }
 
-function RunStatus({ run }) {
-  if (!run || run.status === 'completed') return null;
-
-  if (run.waiting_for === 'captcha') {
-    return (
-      <div className="notice notice-warning" role="alert">
-        <h2>LinkedIn wants a CAPTCHA solved</h2>
-        <p>
-          On the computer running TalentScout, a Chromium window opened by the
-          scraper is showing LinkedIn&apos;s check (look for it in the taskbar).
-          Solve it there and this search carries on by itself.
-        </p>
-        <p>
-          If nobody solves it within {run.captcha_wait_minutes ?? 5} minutes, the
-          run stops and this page explains how to continue.
-        </p>
-      </div>
-    );
-  }
-
-  if (ACTIVE_STATUSES.includes(run.status)) {
-    return (
-      <div className="notice notice-info" role="status">
-        <h2>{run.status === 'queued' ? 'Search queued' : 'Search in progress'}</h2>
-        <p>
-          Profiles are visited at a human pace, so a run can take from a few
-          minutes to over half an hour. This page updates by itself; you can
-          leave it and come back.
-        </p>
-        {run.message && <p className="notice-log">{run.message}</p>}
-      </div>
-    );
-  }
-
-  if (run.status === 'verification_required') {
-    return (
-      <div className="notice notice-warning" role="alert">
-        <h2>LinkedIn needs manual verification</h2>
-        <p>{run.message}</p>
-        <p>
-          Ask whoever looks after the TalentScout computer to do this, then click
-          Run again.
-        </p>
-        <p>Scheduled daily searches are paused until a search is started from here again.</p>
-      </div>
-    );
-  }
-
+function StatsStrip({ shown }) {
+  if (!shown.length) return null;
+  const top = shown.reduce((best, c) => Math.max(best, c.final_score ?? 0), 0);
+  const strong = shown.filter((c) => c.final_score >= 80).length;
+  const average = Math.round(shown.reduce((sum, c) => sum + (c.final_score ?? 0), 0) / shown.length);
+  const items = [
+    ['Candidates', shown.length, 'match the filters'],
+    ['Highly recommended', strong, 'score 80 or more'],
+    ['Top score', top, 'out of 100'],
+    ['Average score', average, 'across this list'],
+  ];
   return (
-    <div className="notice notice-error" role="alert">
-      <h2>The last run did not finish</h2>
-      <p>{run.message || 'Unknown error.'}</p>
-      <p>Candidates saved before it stopped are kept; run the search again to continue.</p>
-    </div>
+    <dl className="stats-strip">
+      {items.map(([label, value, note]) => (
+        <div className="stat" key={label}>
+          <dt>{label}</dt>
+          <dd>
+            <strong>{value}</strong>
+            <span>{note}</span>
+          </dd>
+        </div>
+      ))}
+    </dl>
   );
 }
 
@@ -120,6 +105,24 @@ function Toggle({ checked, onChange, children }) {
       <span className="toggle-track" aria-hidden="true" />
       <span>{children}</span>
     </label>
+  );
+}
+
+function SkeletonList() {
+  return (
+    <ol className="candidate-list" aria-hidden="true">
+      {[0, 1, 2].map((key) => (
+        <li key={key} className="skeleton-card">
+          <span className="skeleton skeleton-avatar" />
+          <span className="skeleton-lines">
+            <span className="skeleton skeleton-line" style={{ width: '38%' }} />
+            <span className="skeleton skeleton-line" style={{ width: '62%' }} />
+            <span className="skeleton skeleton-line" style={{ width: '48%' }} />
+          </span>
+          <span className="skeleton skeleton-ring" />
+        </li>
+      ))}
+    </ol>
   );
 }
 
@@ -192,6 +195,8 @@ export default function SearchResults() {
       list.sort(
         (a, b) => (b.total_experience_years ?? -1) - (a.total_experience_years ?? -1),
       );
+    } else if (sortBy === 'role') {
+      list.sort((a, b) => b.role_match - a.role_match || b.final_score - a.final_score);
     }
     return list;
   }, [candidates, onlyLocation, onlyExperienced, sortBy, years]);
@@ -221,7 +226,15 @@ export default function SearchResults() {
       </section>
     );
   }
-  if (!result) return <p className="loading-state" role="status">Loading candidates…</p>;
+  if (!result) {
+    return (
+      <section className="results-page" aria-busy="true">
+        <p className="visually-hidden" role="status">Loading candidates…</p>
+        <span className="skeleton skeleton-title" />
+        <SkeletonList />
+      </section>
+    );
+  }
 
   const { criteria, run } = result;
   const running = run && ACTIVE_STATUSES.includes(run.status);
@@ -240,9 +253,9 @@ export default function SearchResults() {
           <p className="eyebrow">Search results</p>
           <h1 id="results-title">{criteria.technical_role}</h1>
           <p className="results-criteria">
-            <span>{locationLabel(criteria.work_location)}</span>
+            <span className="criteria-chip"><MapPinIcon className="icon icon-xs" /> {locationLabel(criteria.work_location)}</span>
             <StatusBadge status={run?.status} />
-            {lastRun && !running && <span>Last run {relativeTime(lastRun)}</span>}
+            {lastRun && !running && <span className="muted">Last run {relativeTime(lastRun)}</span>}
           </p>
         </div>
         <button
@@ -251,61 +264,68 @@ export default function SearchResults() {
           onClick={runAgain}
           disabled={running || starting}
         >
-          <RefreshIcon />
-          {running ? 'Run in progress' : starting ? 'Starting…' : 'Run again'}
+          <RefreshIcon className={`icon${running || starting ? ' spin' : ''}`} />
+          {running ? 'Search running' : starting ? 'Starting…' : 'Run again'}
         </button>
       </header>
 
       {error && <p className="form-error" role="alert">{error}</p>}
-      <RunStatus run={run} />
+      <RunTracker run={run} />
+      <RunProblem run={run} />
 
       {(candidates.length > 0 || lowFitCount > 0) && (
-        <div className="toolbar" role="group" aria-label="Filter and sort">
-          <Toggle checked={onlyLocation} onChange={setOnlyLocation}>
-            Only in {locationLabel(criteria.work_location)}
-          </Toggle>
-          <label className="years-field">
-            <span>Minimum years</span>
-            <input
-              type="number"
-              inputMode="decimal"
-              min="0"
-              step="0.5"
-              value={minYears}
-              onChange={(event) => setMinYears(event.target.value)}
-            />
-          </label>
-          <Toggle checked={onlyExperienced} onChange={setOnlyExperienced}>
-            Only {years}+ years
-          </Toggle>
-          <label className="sort">
-            <span>Sort by</span>
-            <select value={sortBy} onChange={(event) => setSortBy(event.target.value)}>
-              <option value="score">Match score</option>
-              <option value="experience">Experience</option>
-            </select>
-          </label>
-          {lowFitCount > 0 && (
-            <Toggle checked={showHidden} onChange={setShowHidden}>
-              Show hidden
-            </Toggle>
-          )}
+        <>
+          <StatsStrip shown={shown} />
+          <div className="toolbar" role="group" aria-label="Filter and sort">
+            <div className="toolbar-filters">
+              <Toggle checked={onlyLocation} onChange={setOnlyLocation}>
+                Only {locationLabel(criteria.work_location)}
+              </Toggle>
+              <label className="inline-field">
+                <span>Min. years</span>
+                <input
+                  type="number"
+                  inputMode="decimal"
+                  min="0"
+                  step="0.5"
+                  value={minYears}
+                  onChange={(event) => setMinYears(event.target.value)}
+                />
+              </label>
+              <Toggle checked={onlyExperienced} onChange={setOnlyExperienced}>
+                Only {years}+ years
+              </Toggle>
+              {lowFitCount > 0 && (
+                <Toggle checked={showHidden} onChange={setShowHidden}>
+                  Show {lowFitCount} below fit {minRoleFit}
+                </Toggle>
+              )}
+            </div>
+            <label className="inline-field">
+              <span>Sort</span>
+              <select value={sortBy} onChange={(event) => setSortBy(event.target.value)}>
+                <option value="score">Match score</option>
+                <option value="role">Role fit</option>
+                <option value="experience">Experience</option>
+              </select>
+            </label>
+          </div>
           <p className="toolbar-count" aria-live="polite">
-            {shown.length > listed.length ? 'Showing top' : 'Showing'} {listed.length} of{' '}
-            {shown.length}
-            {!showHidden && lowFitCount > 0 &&
-              ` · ${lowFitCount} below role fit ${minRoleFit} hidden`}
+            {shown.length > listed.length ? 'Showing top' : 'Showing'} {listed.length} of {shown.length}
+            {!showHidden && lowFitCount > 0 && ` · ${lowFitCount} below role fit ${minRoleFit} hidden`}
           </p>
-        </div>
+        </>
       )}
 
       {listed.length ? (
         <>
           <ol className="candidate-list">
-            {listed.map((candidate) => (
+            {listed.map((candidate, index) => (
               <CandidateCard
                 key={candidate.candidate_id}
                 candidate={candidate}
+                rank={index + 1}
+                index={index}
                 searchId={searchId}
                 years={years}
                 minRoleFit={minRoleFit}
@@ -322,26 +342,30 @@ export default function SearchResults() {
             </button>
           )}
         </>
+      ) : running && !candidates.length ? (
+        <SkeletonList />
       ) : (
-        <div className="empty-state panel">
+        <div className="empty-state">
+          <span className="empty-icon" aria-hidden="true"><UsersIcon /></span>
           <h2>
             {filteredOut > 0
               ? 'No candidates match these filters'
               : lowFitCount > 0
                 ? `No one at role fit ${minRoleFit} or above yet`
-                : running
-                ? 'No candidates yet'
                 : 'No candidates found'}
           </h2>
           <p>
             {filteredOut > 0
-              ? `${filteredOut} scored ${filteredOut === 1 ? 'person is' : 'people are'} hidden. Turn off a filter to see them.`
+              ? `${filteredOut} scored ${filteredOut === 1 ? 'person is' : 'people are'} hidden by the filters. Turn one off to see them.`
               : lowFitCount > 0
-                ? `${lowFitCount} scored ${lowFitCount === 1 ? 'person is' : 'people are'} below role fit ${minRoleFit}. Turn on "Show hidden" to see them.`
-                : running
-                ? 'Candidates appear here as soon as their profiles are read and scored.'
-                : 'Try a broader role name or the other location.'}
+                ? `${lowFitCount} scored ${lowFitCount === 1 ? 'person is' : 'people are'} below role fit ${minRoleFit}. Run the search again to fetch more people, or show the hidden ones.`
+                : 'Try a broader role name or the other city.'}
           </p>
+          {lowFitCount > 0 && !showHidden && filteredOut === 0 && (
+            <button className="button button-secondary" type="button" onClick={() => setShowHidden(true)}>
+              Show {lowFitCount} hidden
+            </button>
+          )}
         </div>
       )}
     </section>

@@ -1,6 +1,6 @@
 """Run the real scraper against 150 synthetic LinkedIn-like profiles, offline.
 
-Run from the repository root with: python offline_scraper_demo.py
+Run from the repository root with: python scraper/offline_scraper_demo.py
 Outputs are saved in a new, ignored output/offline-demo-* directory.
 """
 
@@ -23,7 +23,7 @@ from playwright.sync_api import sync_playwright
 import search
 
 
-PROJECT_ROOT = Path(__file__).resolve().parent
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 PROFILE_COUNT = 150
 RESULTS_PER_PAGE = 30
 

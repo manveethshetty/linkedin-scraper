@@ -14,6 +14,10 @@ class Candidate(db.Model):
     id = db.Column(db.String(36), primary_key=True, default=lambda: str(uuid4()))
     # Normalized profile URL (search.normalize_source_url): the person's identity.
     linkedin_url = db.Column(db.Text, nullable=False, unique=True)
+    # LinkedIn's internal member id ("ACwAA..."). Search APIs return profile
+    # URLs built from it instead of the public URL, so it is what lets a
+    # search skip stored and blocked people before paying for a profile.
+    linkedin_member_id = db.Column(db.Text, index=True)
     name = db.Column(db.String(300), nullable=False)
     headline = db.Column(db.Text)
     about = db.Column(db.Text)

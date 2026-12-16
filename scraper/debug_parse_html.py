@@ -1,7 +1,7 @@
 """Re-run the scraper's parsing on pages saved with SCRAPER_SAVE_HTML=1.
 
-    python debug_parse_html.py output/debug-html/<url-hash>
-    python debug_parse_html.py output/debug-html/search-results/<role>-<location>-p1.html
+    python scraper/debug_parse_html.py output/debug-html/<url-hash>
+    python scraper/debug_parse_html.py output/debug-html/search-results/<role>-<location>-p1.html
 
 The folder holds profile.html, experience.html and skills.html as the scraper
 saw them; a single .html file is a saved search result page. They are loaded into a local headless browser with JavaScript off

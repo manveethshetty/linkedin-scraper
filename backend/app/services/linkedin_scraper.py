@@ -8,7 +8,7 @@ from collections import deque
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
-SCRIPT_PATH = PROJECT_ROOT / "search.py"
+SCRIPT_PATH = PROJECT_ROOT / "scraper" / "search.py"
 # search.py exit codes (see EXIT_* in search.py).
 EXIT_VERIFICATION_REQUIRED = 3
 EXIT_BUSY = 4

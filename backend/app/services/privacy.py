@@ -1,5 +1,6 @@
 import csv
 import json
+import re
 import shutil
 from urllib.parse import urlsplit
 from pathlib import Path
@@ -69,7 +70,25 @@ def remove_candidate_artifacts(profile_url):
         if profile_path in results_page.read_text(encoding="utf-8", errors="ignore").lower():
             results_page.unlink()
 
-    for path in OUTPUT_DIR.glob("*.json"):
+    # provider_bakeoff.py: raw API responses use each provider's own field
+    # names, so a file that mentions the person is deleted whole; the
+    # normalized <provider>.json files are cleaned like the scraper's JSON.
+    bakeoff_dir = OUTPUT_DIR / "provider-bakeoff"
+    # "/in/example" must not match "/in/example2".
+    mention = re.compile(re.escape(profile_path) + r"(?![\w%-])")
+    for raw_path in bakeoff_dir.glob("*/*.raw.json"):
+        if mention.search(raw_path.read_text(encoding="utf-8", errors="ignore").lower()):
+            raw_path.unlink()
+    json_paths = [
+        *OUTPUT_DIR.glob("*.json"),
+        *(
+            path
+            for path in bakeoff_dir.glob("*/*.json")
+            if not path.name.endswith(".raw.json")
+        ),
+    ]
+
+    for path in json_paths:
         with path.open(encoding="utf-8") as json_file:
             payload = json.load(json_file)
         cleaned = _remove_json_records(payload, normalized_profile_url)

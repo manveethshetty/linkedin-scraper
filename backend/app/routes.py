@@ -17,6 +17,7 @@ from .services.runs import (
 from .services.scraper_status import scraper_status
 from .services.search import (
     get_or_create_search,
+    member_id_url,
     normalize_role_query,
     profile_url_hash,
     search_criteria,
@@ -277,9 +278,14 @@ def delete_candidate(candidate_id):
         current_app.logger.exception("Could not remove generated candidate artifacts.")
         return _error("Could not remove candidate data from generated files.", 500)
 
-    url_hash = profile_url_hash(candidate.linkedin_url)
-    if db.session.get(BlockedProfile, url_hash) is None:
-        db.session.add(BlockedProfile(url_hash=url_hash))
+    blocked_urls = [candidate.linkedin_url]
+    if candidate.linkedin_member_id:
+        # API searches name people by member id, so block that form too.
+        blocked_urls.append(member_id_url(candidate.linkedin_member_id))
+    for blocked_url in blocked_urls:
+        url_hash = profile_url_hash(blocked_url)
+        if db.session.get(BlockedProfile, url_hash) is None:
+            db.session.add(BlockedProfile(url_hash=url_hash))
     # Old per-search scores kept by migration 003, on databases that have it.
     if inspect(db.engine).has_table("search_candidates_archive"):
         db.session.execute(

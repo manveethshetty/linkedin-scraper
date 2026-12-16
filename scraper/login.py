@@ -10,7 +10,7 @@ from dotenv import load_dotenv
 from playwright.sync_api import sync_playwright
 
 
-PROJECT_ROOT = Path(__file__).resolve().parent
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 STATE_FILE = PROJECT_ROOT / "auth" / "state.json"
 load_dotenv(PROJECT_ROOT / ".env")
 

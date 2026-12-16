@@ -1,4 +1,5 @@
 import { Link, Navigate, NavLink, Route, Routes } from 'react-router-dom';
+import { BrandMark, SearchIcon } from './components.jsx';
 import CandidateDetails from './pages/CandidateDetails.jsx';
 import SearchPage from './pages/SearchPage.jsx';
 import SearchResults from './pages/SearchResults.jsx';
@@ -9,12 +10,16 @@ export default function App() {
       <a className="skip-link" href="#main">Skip to content</a>
       <header className="topbar">
         <div className="topbar-inner">
-          <Link className="brand" to="/">
-            <span className="brand-mark" aria-hidden="true">TS</span>
-            <span>TalentScout</span>
+          <Link className="brand" to="/" aria-label="TalentScout home">
+            <BrandMark />
+            <span className="brand-text">
+              Talent<span>Scout</span>
+            </span>
           </Link>
           <nav aria-label="Main">
-            <NavLink className="nav-link" to="/" end>New search</NavLink>
+            <NavLink className="nav-link" to="/" end>
+              <SearchIcon /> New search
+            </NavLink>
           </nav>
         </div>
       </header>
@@ -26,6 +31,11 @@ export default function App() {
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </main>
+      <footer className="site-footer">
+        <p>
+          TalentScout · public profile data via API, assessed by Gemini · Mangaluru &amp; Udupi
+        </p>
+      </footer>
     </div>
   );
 }
