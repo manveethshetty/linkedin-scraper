@@ -184,6 +184,8 @@ h1 {
 .bar { flex: 1; height: 8px; overflow: hidden; background: var(--color-muted); border-radius: 999px; }
 .bar-fill { display: block; height: 100%; background: var(--tone-bar); border-radius: inherit; transition: width .4s var(--ease); }
 .bar-value { width: 30px; color: var(--color-foreground); font: 500 14px var(--font-mono); text-align: right; font-variant-numeric: tabular-nums; }
+.breakdown .breakdown-note { display: block; color: var(--color-subtle-foreground); font: 400 12px var(--font-mono); }
+.breakdown-compact .breakdown-note { grid-column: 2; margin-top: -4px; }
 .breakdown-compact { gap: 6px; min-width: 190px; }
 .breakdown-compact .breakdown-row { grid-template-columns: 78px 1fr; align-items: center; gap: 8px; }
 .breakdown-compact dt { font-size: 13px; }

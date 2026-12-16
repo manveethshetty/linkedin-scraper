@@ -33,12 +33,22 @@ const PARTS = [
   ['location_match', 'Location', '15%'],
 ];
 
+/** "3.2 of 4 yrs" under the experience bar when someone is below the minimum. */
+function experienceNote(candidate) {
+  const minimum = candidate.minimum_experience;
+  if (minimum == null || minimum <= 0 || candidate.experience_match >= 100) return '';
+  const years = candidate.total_experience_years;
+  if (years == null) return 'Years not stated';
+  return `${Math.round(years * 10) / 10} of ${minimum} yrs`;
+}
+
 /** Role / experience / location bars; the weights match the backend formula. */
 export function ScoreBreakdown({ candidate, compact = false }) {
   return (
     <dl className={`breakdown${compact ? ' breakdown-compact' : ''}`}>
       {PARTS.map(([key, label, weight]) => {
         const value = candidate[key];
+        const note = key === 'experience_match' ? experienceNote(candidate) : '';
         return (
           <div className="breakdown-row" key={key}>
             <dt>
@@ -54,6 +64,7 @@ export function ScoreBreakdown({ candidate, compact = false }) {
               </span>
               <span className="bar-value">{value ?? '–'}</span>
             </dd>
+            {note && <dd className="breakdown-note">{note}</dd>}
           </div>
         );
       })}

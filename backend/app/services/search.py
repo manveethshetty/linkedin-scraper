@@ -229,12 +229,25 @@ def _location_matches(candidate_location, requested_location):
     return has_mangaluru or has_udupi
 
 
+def experience_credit(years, minimum_years):
+    """Partial credit: the share of the minimum a person has, capped at 100.
+
+    3.2 years against a 4-year minimum gives 80. Unknown years give 0, and
+    a 0-year minimum is met by anyone whose years are known.
+    frontend/src/format.js (experienceCredit) mirrors this.
+    """
+    if years is None:
+        return 0
+    if minimum_years <= 0 or years >= minimum_years:
+        return 100
+    return max(0, min(100, round(years / minimum_years * 100)))
+
+
 def score_candidate(candidate, criteria, assessment):
     role_match = assessment["role_match"]
-    experience_match = int(
-        candidate["total_experience_years"] is not None
-        and candidate["total_experience_years"] >= criteria["minimum_experience"]
-    ) * 100
+    experience_match = experience_credit(
+        candidate["total_experience_years"], criteria["minimum_experience"]
+    )
     location_match = int(
         _location_matches(candidate["work_location"], criteria["work_location"])
     ) * 100

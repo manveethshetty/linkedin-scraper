@@ -94,18 +94,30 @@ function recommendationFor(score) {
 }
 
 /**
+ * Partial experience credit, the backend's experience_credit: the share of the
+ * minimum a person has, capped at 100 (3.2 of 4 years gives 80).
+ */
+export function experienceCredit(years, minimumYears) {
+  if (years == null) return 0;
+  if (minimumYears <= 0 || years >= minimumYears) return 100;
+  return Math.max(0, Math.min(100, roundHalfEven((years / minimumYears) * 100)));
+}
+
+/**
  * Re-score a result for another minimum-experience value, with the backend's
  * formula (score_candidate): role x 0.50 + experience x 0.35 + location x 0.15.
+ * Also keeps the minimum, so the experience bar can show "3.2 of 4 yrs".
  */
 export function rescore(candidate, minimumYears) {
   const years = candidate.total_experience_years;
-  const experienceMatch = years != null && years >= minimumYears ? 100 : 0;
+  const experienceMatch = experienceCredit(years, minimumYears);
   const finalScore = roundHalfEven(
     candidate.role_match * 0.5 + experienceMatch * 0.35 + candidate.location_match * 0.15,
   );
   return {
     ...candidate,
     experience_match: experienceMatch,
+    minimum_experience: minimumYears,
     final_score: finalScore,
     recommendation: recommendationFor(finalScore),
   };

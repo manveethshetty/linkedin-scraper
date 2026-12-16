@@ -19,6 +19,7 @@ from app.services.search import (
     normalize_role_query,
     normalize_source_url,
     profile_url_hash,
+    experience_credit,
     score_candidate,
 )
 
@@ -146,6 +147,23 @@ class SearchServiceTests(unittest.TestCase):
         self.assertEqual(scores["location_match"], 100)
         self.assertEqual(scores["final_score"], 90)
         self.assertEqual(scores["recommendation"], "Highly Recommended")
+
+    def test_experience_below_the_minimum_gets_partial_credit(self):
+        self.assertEqual(experience_credit(3.2, 4), 80)
+        self.assertEqual(experience_credit(2.8, 4), 70)
+        self.assertEqual(experience_credit(8.8, 4), 100)
+        self.assertEqual(experience_credit(4, 4), 100)
+        self.assertEqual(experience_credit(0, 4), 0)
+        self.assertEqual(experience_credit(None, 4), 0)
+        self.assertEqual(experience_credit(1.5, 0), 100)
+        scores = score_candidate(
+            {"total_experience_years": 3.2, "work_location": "Mangaluru"},
+            {"minimum_experience": 4.0, "work_location": "Mangaluru"},
+            {"role_match": 88},
+        )
+        # 88 * 0.5 + 80 * 0.35 + 100 * 0.15 = 87
+        self.assertEqual(scores["experience_match"], 80)
+        self.assertEqual(scores["final_score"], 87)
 
     def test_search_endpoint_upserts_and_returns_scored_candidates(self):
         app = create_app(TEST_CONFIG)
@@ -566,9 +584,9 @@ class SearchServiceTests(unittest.TestCase):
 
         self.assertEqual(two["search_id"], five["search_id"])
         self.assertEqual(five["criteria"]["minimum_experience"], 5)
-        # Asha has 3 years: met at 2+, not at 5+.
+        # Asha has 3 years: met at 2+, 3 of 5 (partial credit 60) at 5+.
         self.assertEqual(two["candidates"][0]["experience_match"], 100)
-        self.assertEqual(five["candidates"][0]["experience_match"], 0)
+        self.assertEqual(five["candidates"][0]["experience_match"], 60)
         self.assertEqual(len(listing), 1)
 
 
