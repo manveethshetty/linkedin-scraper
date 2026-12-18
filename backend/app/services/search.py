@@ -3,13 +3,14 @@ import json
 import math
 import os
 import re
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from urllib.parse import urlsplit, urlunsplit
 
 from ..extensions import db
-from ..models import BlockedProfile, Candidate, RoleScore, Search
+from ..models import BlockedProfile, Candidate, RoleScore, RoleScreening, Search
 from .candidate_source import search_candidates
-from .gemini import assess_role_match
+from .gemini import GeminiServiceError, assess_role_match, screen_for_role
 
 
 class CandidateDataError(Exception):
@@ -344,6 +345,113 @@ def max_stored_assessments_per_run():
         return 30
 
 
+def max_screened_per_run():
+    """MAX_SCREENED_PER_RUN: stored people shortlisted by job title per run."""
+    raw = os.getenv("MAX_SCREENED_PER_RUN", "").strip()
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 300
+
+
+def gemini_concurrency():
+    """GEMINI_CONCURRENCY: full assessments run at the same time (1-8)."""
+    raw = os.getenv("GEMINI_CONCURRENCY", "").strip()
+    try:
+        return max(1, min(int(raw), 8))
+    except ValueError:
+        return 3
+
+
+# Bump when the shortlist prompt or its input changes, so people are re-screened.
+SCREENING_VERSION = 1
+SCREENING_BATCH_SIZE = 100
+
+
+def job_titles(candidate):
+    """(current title, earlier distinct titles): all the shortlist looks at."""
+    current = candidate.current_role
+    past = []
+    for entry in candidate.employment_history or []:
+        title = entry.get("role") if isinstance(entry, dict) else None
+        if title and title != current and title not in past:
+            past.append(title)
+    return current, past
+
+
+def screening_fingerprint(role_query, current_title, past_titles):
+    payload = json.dumps(
+        [SCREENING_VERSION, role_query, current_title, past_titles],
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _shortlist_stored(search, role_query, others, on_progress):
+    """Stored people (no score for this role yet) whose job titles fit the
+    role or a related field, using remembered verdicts and screening only
+    people not yet screened. Returns (shortlisted, unrelated_count)."""
+    fingerprints = {
+        candidate.linkedin_url: screening_fingerprint(role_query, *job_titles(candidate))
+        for candidate in others
+    }
+    screenings = {
+        screening.linkedin_url: screening
+        for screening in RoleScreening.query.filter_by(role_query=role_query).all()
+    }
+    to_screen = [
+        candidate
+        for candidate in others
+        if screenings.get(candidate.linkedin_url) is None
+        or screenings[candidate.linkedin_url].input_fingerprint
+        != fingerprints[candidate.linkedin_url]
+    ][: max_screened_per_run()]
+    if to_screen:
+        if on_progress:
+            on_progress(
+                f"Shortlisting {len(to_screen)} stored people for "
+                f"{search.technical_role} by job title",
+                stage="assess", done=None, total=None,
+            )
+        try:
+            for start in range(0, len(to_screen), SCREENING_BATCH_SIZE):
+                batch = to_screen[start:start + SCREENING_BATCH_SIZE]
+                people = []
+                for candidate in batch:
+                    current, past = job_titles(candidate)
+                    people.append({"current_role": current, "past_titles": past})
+                relevant = screen_for_role(search.technical_role, people)
+                for index, candidate in enumerate(batch):
+                    screening = screenings.get(candidate.linkedin_url)
+                    if screening is None:
+                        screening = RoleScreening(
+                            linkedin_url=candidate.linkedin_url, role_query=role_query
+                        )
+                        db.session.add(screening)
+                        screenings[candidate.linkedin_url] = screening
+                    screening.relevant = index in relevant
+                    screening.input_fingerprint = fingerprints[candidate.linkedin_url]
+                    screening.screened_at = datetime.now(timezone.utc)
+                db.session.commit()
+        except GeminiServiceError as error:
+            # Stored people wait for the next run; new people are still scored.
+            db.session.rollback()
+            if on_progress:
+                on_progress(f"Could not shortlist stored people this run: {error}")
+    shortlisted, unrelated = [], 0
+    for candidate in others:
+        screening = screenings.get(candidate.linkedin_url)
+        if screening is None or screening.input_fingerprint != fingerprints[
+            candidate.linkedin_url
+        ]:
+            continue  # Not screened yet (cap or failure): next run.
+        if screening.relevant:
+            shortlisted.append(candidate)
+        else:
+            unrelated += 1
+    return shortlisted, unrelated
+
+
 def search_criteria(search):
     return {
         "technical_role": search.technical_role,
@@ -459,78 +567,119 @@ def execute_saved_search(search, on_progress=None):
             pending.append((candidate, score, fingerprint, None))
 
     # 3. People already stored from other searches (another role) who were
-    # never scored for this role: Gemini only, no LinkedIn visit. Capped per
-    # run, oldest-seen first; the rest are scored on later runs.
+    # never scored for this role: Gemini only, no LinkedIn visit. A quick
+    # title shortlist keeps only those whose careers fit the role or a related
+    # field; the cap bounds run time, oldest-seen first, the rest next run.
     limit = max_stored_assessments_per_run()
-    stored = []
+    stored, unrelated = [], 0
     if limit:
         # relevant_urls already holds everyone scored for this role.
         query = Candidate.query
         if relevant_urls:
             query = query.filter(~Candidate.linkedin_url.in_(relevant_urls))
-        others = query.order_by(
-            Candidate.last_seen_at.asc(), Candidate.created_at.asc()
-        ).all()
-        stored = [
+        others = [
             candidate
-            for candidate in others
+            for candidate in query.order_by(
+                Candidate.last_seen_at.asc(), Candidate.created_at.asc()
+            ).all()
             if _location_matches(candidate.work_location, criteria["work_location"])
             and profile_url_hash(candidate.linkedin_url) not in blocked_hashes
-        ][:limit]
-    for position, candidate in enumerate(stored, start=1):
+        ]
+        shortlisted, unrelated = _shortlist_stored(search, role_query, others, on_progress)
+        stored = shortlisted[:limit]
+        if on_progress:
+            on_progress(None, stats={"screened_out": unrelated})
+    for candidate in stored:
         assessed_payload = {key: getattr(candidate, key) for key in ASSESSED_FIELDS}
         fingerprint = assessment_fingerprint(role_query, assessed_payload)
-        message = (
-            f"Scoring stored candidates for {role_query}: {position} of {len(stored)}"
-        )
-        pending.append((candidate, None, fingerprint, message))
+        pending.append((candidate, None, fingerprint, True))
 
-    scraped_total = sum(1 for item in pending if item[3] is None)
+    scraped_total = sum(1 for item in pending if not item[3])
     if on_progress and not pending:
         on_progress("Everyone is already assessed for this role",
                     stage="assess", done=0, total=0, stats={"assessed": 0})
-    for position, (candidate, score, fingerprint, message) in enumerate(
-        pending, start=1
-    ):
-        if on_progress:
-            on_progress(
-                message
-                or f"Assessing candidate {position} of {scraped_total} with Gemini",
-                stage="assess",
-                done=position - 1,
-                total=len(pending),
-                stats={"current_name": candidate.name},
-            )
-        candidate_payload = {
-            key: getattr(candidate, key) for key in ("name", *ASSESSED_FIELDS)
-        }
-        assessment = assess_role_match(search.technical_role, candidate_payload)
-        if score is None:
-            score = RoleScore(linkedin_url=candidate.linkedin_url, role_query=role_query)
-            db.session.add(score)
-        score.ai_score = (
-            assessment["score"] if "score" in assessment else assessment["role_match"]
-        )
-        score.ai_summary = assessment.get("ai_summary", assessment.get("summary", ""))
-        score.strengths = assessment.get("strengths", [])
-        score.concerns = assessment.get("concerns", [])
-        score.selection_reason = assessment.get("selection_reason", "")
-        score.timeline_json = assessment.get(
-            "timeline_json", candidate.employment_history or []
-        )
-        score.input_fingerprint = fingerprint
-        score.assessed_at = datetime.now(timezone.utc)
-        # Commit each assessment so a Gemini failure later in the run keeps
-        # the work already done; the next run skips these candidates.
-        db.session.commit()
-        if on_progress:
-            on_progress(None, stage="assess", done=position, total=len(pending),
-                        stats={"assessed": position})
+    _assess_pending(search, role_query, pending, scraped_total, len(stored), on_progress)
 
     search.last_run_at = datetime.now(timezone.utc)
     db.session.commit()
 
     return search_results(search)
+
+
+def _save_assessment(candidate, score, fingerprint, role_query, assessment):
+    if score is None:
+        score = RoleScore(linkedin_url=candidate.linkedin_url, role_query=role_query)
+        db.session.add(score)
+    score.ai_score = (
+        assessment["score"] if "score" in assessment else assessment["role_match"]
+    )
+    score.ai_summary = assessment.get("ai_summary", assessment.get("summary", ""))
+    score.strengths = assessment.get("strengths", [])
+    score.concerns = assessment.get("concerns", [])
+    score.selection_reason = assessment.get("selection_reason", "")
+    score.timeline_json = assessment.get(
+        "timeline_json", candidate.employment_history or []
+    )
+    score.input_fingerprint = fingerprint
+    score.assessed_at = datetime.now(timezone.utc)
+    # Commit each assessment so a Gemini failure later in the run keeps the
+    # work already done; the next run skips these candidates.
+    db.session.commit()
+
+
+def _assess_pending(search, role_query, pending, scraped_total, stored_total, on_progress):
+    """Assess with Gemini, GEMINI_CONCURRENCY at a time. Only the Gemini calls
+    run on other threads; every database write stays on this one. On a
+    failure no new calls start, finished ones are still saved, then it raises."""
+    total = len(pending)
+    queue = iter(enumerate(pending, start=1))
+    running = {}
+    done_count = 0
+    first_error = None
+
+    def start_next(executor):
+        try:
+            position, item = next(queue)
+        except StopIteration:
+            return False
+        candidate, _, _, is_stored = item
+        if on_progress:
+            message = (
+                f"Scoring related stored candidates for {role_query}"
+                f" ({stored_total} of them)"
+                if is_stored
+                else f"Assessing candidate {min(position, scraped_total)} of "
+                f"{scraped_total} with Gemini"
+            )
+            on_progress(message, stage="assess", done=done_count, total=total,
+                        stats={"current_name": candidate.name})
+        payload = {key: getattr(candidate, key) for key in ("name", *ASSESSED_FIELDS)}
+        future = executor.submit(assess_role_match, search.technical_role, payload)
+        running[future] = item
+        return True
+
+    with ThreadPoolExecutor(max_workers=gemini_concurrency()) as executor:
+        for _ in range(gemini_concurrency()):
+            if not start_next(executor):
+                break
+        while running:
+            finished, _ = wait(running, return_when=FIRST_COMPLETED)
+            for future in finished:
+                candidate, score, fingerprint, _ = running.pop(future)
+                try:
+                    assessment = future.result()
+                except Exception as error:  # noqa: BLE001 - re-raised below
+                    first_error = first_error or error
+                    continue
+                _save_assessment(candidate, score, fingerprint, role_query, assessment)
+                done_count += 1
+                if on_progress:
+                    on_progress(None, stage="assess", done=done_count, total=total,
+                                stats={"assessed": done_count})
+                if first_error is None:
+                    start_next(executor)
+    if first_error is not None:
+        raise first_error
 
 
 def min_role_fit():

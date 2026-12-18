@@ -70,7 +70,8 @@ def remove_candidate_artifacts(profile_url):
         if profile_path in results_page.read_text(encoding="utf-8", errors="ignore").lower():
             results_page.unlink()
 
-    # provider_bakeoff.py: raw API responses use each provider's own field
+    # Files left by the former provider comparison (provider-bakeoff/): raw
+    # API responses use each provider's own field
     # names, so a file that mentions the person is deleted whole; the
     # normalized <provider>.json files are cleaned like the scraper's JSON.
     bakeoff_dir = OUTPUT_DIR / "provider-bakeoff"

@@ -4,15 +4,10 @@ import { apiRequest, submitSearch } from '../api.js';
 import {
   ArrowRightIcon,
   BriefcaseIcon,
-  ClockIcon,
-  LayersIcon,
   MapPinIcon,
   MinusIcon,
   PlusIcon,
-  RadarIcon,
   SearchIcon,
-  ShieldIcon,
-  SparklesIcon,
   StatusBadge,
 } from '../components.jsx';
 import { locationLabel, plural, relativeTime } from '../format.js';
@@ -23,23 +18,20 @@ const LOCATIONS = [
   { value: 'Both', label: 'Both cities' },
 ];
 
-const SUGGESTED_ROLES = ['Data Analyst', 'QA Engineer', 'Full Stack Developer', 'AI Engineer', 'UI Designer'];
+const SUGGESTED_ROLES = ['Data Analyst', 'QA Engineer', 'Full Stack Developer', 'UI Designer'];
 
 const STEPS = [
   {
-    icon: RadarIcon,
     title: 'Discover',
-    text: 'Searches public LinkedIn profiles for the role and city through a data API. No LinkedIn login is used.',
+    text: 'Find profiles for the role and selected location.',
   },
   {
-    icon: LayersIcon,
     title: 'Enrich',
-    text: 'Fetches full profiles (jobs, skills, About) for new people only. People already on file are re-scored for free.',
+    text: 'Review experience, skills and work history.',
   },
   {
-    icon: SparklesIcon,
     title: 'Assess',
-    text: 'Gemini reads each profile and scores role fit; experience and location complete the match score.',
+    text: 'Compare role fit, experience and location.',
   },
 ];
 
@@ -87,16 +79,19 @@ function UsageGauge({ status }) {
   );
 }
 
-function RecentSearches({ searches }) {
-  if (!searches?.length) return null;
+function RecentSearches({ searches, onDelete, pendingDelete, setPendingDelete, deleting, error, loadError, onRetry }) {
   return (
-    <section className="recent" aria-labelledby="recent-title">
+    <section className="recent card" id="history" aria-labelledby="recent-title">
       <div className="section-head">
-        <h2 id="recent-title">Recent searches</h2>
-        <span>{plural(searches.length, 'search', 'searches')}</span>
+        <h2 id="recent-title">Search history</h2>
+        <span>{plural(searches?.length || 0, 'search', 'searches')}</span>
       </div>
+      {error && <p className="form-error" role="alert">{error}</p>}
+      {loadError && <div className="history-load-error" role="alert"><span>{loadError}</span><button type="button" onClick={onRetry}>Try again</button></div>}
+      {searches === null && !loadError && <p className="history-empty">Loading saved searches…</p>}
+      {searches?.length === 0 && <p className="history-empty">Your searches will appear here after you run one.</p>}
       <ul className="recent-list">
-        {searches.map((search) => (
+        {(searches || []).map((search) => (
           <li key={search.search_id}>
             <Link className="recent-item" to={`/search/${search.search_id}`}>
               <span className="recent-icon" aria-hidden="true"><BriefcaseIcon /></span>
@@ -114,11 +109,20 @@ function RecentSearches({ searches }) {
                 </span>
                 <StatusBadge status={search.run?.status} />
               </span>
-              <ArrowRightIcon className="icon recent-arrow" />
             </Link>
+            {pendingDelete === search.search_id ? (
+              <div className="history-confirm">
+                <span>Delete this search?</span>
+                <button type="button" onClick={() => onDelete(search.search_id)} disabled={deleting === search.search_id}>{deleting === search.search_id ? 'Deleting…' : 'Delete'}</button>
+                <button type="button" onClick={() => setPendingDelete(null)} disabled={deleting === search.search_id}>Cancel</button>
+              </div>
+            ) : (
+              <button type="button" className="history-remove" aria-label={`Delete ${search.criteria.technical_role} search`} title={['queued', 'running'].includes(search.run?.status) ? 'Wait for the search to finish' : `Delete ${search.criteria.technical_role} search`} disabled={['queued', 'running'].includes(search.run?.status)} onClick={() => setPendingDelete(search.search_id)}>×</button>
+            )}
           </li>
         ))}
       </ul>
+      <p className="history-note">Deleting a search removes its saved runs. Candidate profiles remain available for other searches.</p>
     </section>
   );
 }
@@ -132,6 +136,20 @@ export default function SearchPage() {
   const [error, setError] = useState('');
   const [status, setStatus] = useState(null);
   const [searches, setSearches] = useState(null);
+  const [pendingDelete, setPendingDelete] = useState(null);
+  const [deleting, setDeleting] = useState(null);
+  const [deleteError, setDeleteError] = useState('');
+  const [historyError, setHistoryError] = useState('');
+
+  async function loadSearches() {
+    setHistoryError('');
+    try {
+      const payload = await apiRequest('/api/searches');
+      setSearches(payload.searches);
+    } catch {
+      setHistoryError('Could not load saved searches. Check that the backend is running.');
+    }
+  }
 
   useEffect(() => {
     let active = true;
@@ -141,7 +159,7 @@ export default function SearchPage() {
       .catch(() => {});
     apiRequest('/api/searches')
       .then((payload) => active && setSearches(payload.searches))
-      .catch(() => {});
+      .catch(() => active && setHistoryError('Could not load saved searches. Check that the backend is running.'));
     return () => {
       active = false;
     };
@@ -178,30 +196,33 @@ export default function SearchPage() {
     }
   }
 
+  async function handleDelete(searchId) {
+    setDeleting(searchId);
+    setDeleteError('');
+    try {
+      await apiRequest(`/api/searches/${searchId}`, { method: 'DELETE' });
+      setSearches((current) => current.filter((search) => search.search_id !== searchId));
+      setPendingDelete(null);
+    } catch (requestError) {
+      setDeleteError(requestError.message);
+    } finally {
+      setDeleting(null);
+    }
+  }
+
   return (
     <div className="search-page">
+      <div className="dashboard-heading"><div><p className="section-kicker">TALENT DISCOVERY</p><h1>Find candidates</h1><p>Search and review technical talent in Mangaluru and Udupi.</p></div><span>Recruiting workspace</span></div>
       <section className="hero" aria-labelledby="search-title">
-        <div className="hero-glow" aria-hidden="true" />
         <div className="hero-copy">
-          <p className="eyebrow eyebrow-on-dark">
-            <SparklesIcon className="icon icon-xs" /> AI talent discovery · Mangaluru &amp; Udupi
-          </p>
-          <h1 id="search-title">
-            Find the right people, <span className="text-gradient">ranked by fit.</span>
-          </h1>
-          <p className="hero-intro">
-            Name a role. TalentScout finds matching professionals on LinkedIn, reads their full
-            profiles and has Gemini score every one for role fit, experience and location.
-          </p>
-          <ul className="hero-points">
-            <li><ClockIcon className="icon icon-sm" /> Most searches finish in 1–3 minutes</li>
-            <li><ShieldIcon className="icon icon-sm" /> No LinkedIn account or login involved</li>
-          </ul>
+          <p className="section-kicker">START HERE</p>
+          <h2 id="search-title">New search</h2>
+          <p className="hero-intro">Choose a role and location. We&apos;ll find profiles and rank candidates by fit.</p>
         </div>
 
         <form className="search-card" onSubmit={handleSubmit} aria-label="New candidate search">
           <label className="field">
-            <span className="field-label">Role</span>
+            <span className="field-label">Role to hire</span>
             <span className="input-icon">
               <SearchIcon />
               <input
@@ -228,7 +249,7 @@ export default function SearchPage() {
           </div>
 
           <fieldset className="field">
-            <legend className="field-label">Location</legend>
+            <legend className="field-label">Work location</legend>
             <div className="segmented">
               {LOCATIONS.map((option) => (
                 <label key={option.value} className="segment">
@@ -269,7 +290,7 @@ export default function SearchPage() {
                 <PlusIcon />
               </button>
             </div>
-            <p className="field-help">Used to rank results; you can change it later without a new search.</p>
+            <p className="field-help">You can adjust this when reviewing results.</p>
           </div>
 
           {error && <p className="form-error" role="alert">{error}</p>}
@@ -280,11 +301,11 @@ export default function SearchPage() {
       </section>
 
       <section className="how" aria-label="How a search works">
-        {STEPS.map(({ icon: StepIcon, title, text }, index) => (
+        {STEPS.map(({ title, text }, index) => (
           <article className="how-step" key={title}>
-            <span className="how-icon" aria-hidden="true"><StepIcon /></span>
+            <span className="how-icon" aria-hidden="true">0{index + 1}</span>
             <div>
-              <h2><span className="how-number">0{index + 1}</span> {title}</h2>
+              <h2>{title}</h2>
               <p>{text}</p>
             </div>
           </article>
@@ -292,7 +313,7 @@ export default function SearchPage() {
       </section>
 
       <div className="search-lower">
-        <RecentSearches searches={searches} />
+        <RecentSearches searches={searches} onDelete={handleDelete} pendingDelete={pendingDelete} setPendingDelete={setPendingDelete} deleting={deleting} error={deleteError} loadError={historyError} onRetry={loadSearches} />
         <aside>
           <UsageGauge status={status} />
         </aside>

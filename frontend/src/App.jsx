@@ -1,5 +1,5 @@
 import { Link, Navigate, NavLink, Route, Routes } from 'react-router-dom';
-import { BrandMark, SearchIcon } from './components.jsx';
+import { BrandMark, BriefcaseIcon, SearchIcon } from './components.jsx';
 import CandidateDetails from './pages/CandidateDetails.jsx';
 import SearchPage from './pages/SearchPage.jsx';
 import SearchResults from './pages/SearchResults.jsx';
@@ -8,7 +8,7 @@ export default function App() {
   return (
     <div className="app-shell">
       <a className="skip-link" href="#main">Skip to content</a>
-      <header className="topbar">
+      <aside className="topbar">
         <div className="topbar-inner">
           <Link className="brand" to="/" aria-label="TalentScout home">
             <BrandMark />
@@ -16,13 +16,17 @@ export default function App() {
               Talent<span>Scout</span>
             </span>
           </Link>
+          <p className="brand-subtitle">Recruiting workspace</p>
+          <span className="nav-caption">WORKSPACE</span>
           <nav aria-label="Main">
             <NavLink className="nav-link" to="/" end>
-              <SearchIcon /> New search
+              <SearchIcon /> Dashboard
             </NavLink>
+            <a className="nav-link" href="/#history"><BriefcaseIcon /> Search history</a>
           </nav>
+          <div className="sidebar-foot">Find talent across Mangaluru and Udupi.</div>
         </div>
-      </header>
+      </aside>
       <main className="page-container" id="main">
         <Routes>
           <Route path="/" element={<SearchPage />} />
@@ -31,11 +35,6 @@ export default function App() {
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </main>
-      <footer className="site-footer">
-        <p>
-          TalentScout · public profile data via API, assessed by Gemini · Mangaluru &amp; Udupi
-        </p>
-      </footer>
     </div>
   );
 }

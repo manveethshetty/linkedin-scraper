@@ -40,7 +40,6 @@ The results page shows the run live: a percentage, the current stage, counts, an
 | `frontend/` | React 19 + Vite app (search, live run tracker, results, candidate profiles) |
 | `n8n/` | Workflows for the scheduled daily search and the search webhook |
 | `scraper/` | Legacy Playwright scraper. Logs in with a LinkedIn account, so it is opt-in only (`CANDIDATE_SOURCE=linkedin_scraper`) |
-| `tools/provider_bakeoff.py` | Compares people-data APIs on one search (dry run unless `--live`) |
 | `output/` | Run state and CSV backups (git-ignored) |
 
 ## Setup

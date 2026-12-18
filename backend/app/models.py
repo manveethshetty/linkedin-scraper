@@ -47,6 +47,11 @@ class Candidate(db.Model):
         back_populates="candidate",
         cascade="all, delete-orphan",
     )
+    role_screenings = db.relationship(
+        "RoleScreening",
+        back_populates="candidate",
+        cascade="all, delete-orphan",
+    )
 
 
 class Search(db.Model):
@@ -95,6 +100,31 @@ class RoleScore(db.Model):
     )
 
     candidate = db.relationship("Candidate", back_populates="role_scores")
+
+
+class RoleScreening(db.Model):
+    """Whether a stored person's job titles fit a role, from the quick title
+    shortlist. Only people marked relevant get a full Gemini assessment for
+    that role; the verdict is kept so nobody is screened twice."""
+
+    __tablename__ = "role_screenings"
+
+    linkedin_url = db.Column(
+        db.Text,
+        db.ForeignKey(
+            "candidates.linkedin_url", ondelete="CASCADE", onupdate="CASCADE"
+        ),
+        primary_key=True,
+    )
+    role_query = db.Column(db.String(300), primary_key=True)
+    relevant = db.Column(db.Boolean, nullable=False)
+    # Hash of the role and the titles screened; changed titles mean re-screening.
+    input_fingerprint = db.Column(db.String(64), nullable=False)
+    screened_at = db.Column(
+        db.DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+    candidate = db.relationship("Candidate", back_populates="role_screenings")
 
 
 class SearchRun(db.Model):

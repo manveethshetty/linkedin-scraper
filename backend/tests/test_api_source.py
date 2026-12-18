@@ -119,6 +119,32 @@ class ApiSourceTests(unittest.TestCase):
         self.assertEqual(search_input["locations"], ["Mangaluru, Karnataka, India"])
         self.assertEqual(search_input["currentJobTitles"], ["AI Engineer"])
 
+    def test_one_unusable_profile_does_not_fail_the_paid_batch(self):
+        nameless = full("nameless-person")
+        nameless["firstName"] = None
+        fake = FakeApify(
+            searches=[[short("new-person"), short("nameless-person")]],
+            profiles=[[full("new-person"), nameless]],
+        )
+        result = self.search(fake, known=(), blocked=())
+        self.assertEqual([c["source_url"] for c in result["candidates"]],
+                         ["https://www.linkedin.com/in/new-person"])
+        self.assertEqual(api_source.profiles_used_today(), 2)  # Apify charged for both
+        self.assertIn("Skipped 1 profiles with missing or invalid data", self.messages)
+
+    def test_empty_profile_run_is_an_error_not_zero_new_people(self):
+        # Apify's free plan "succeeds" with no results when asked for more
+        # than 10 profiles in one run.
+        fake = FakeApify(searches=[[short("new-person")]], profiles=[[]])
+        with self.assertRaises(data_providers.ProviderError) as raised:
+            self.search(fake, known=(), blocked=())
+        self.assertIn("no profiles", str(raised.exception))
+        self.assertFalse((self.output / api_source.PROGRESS_FILE).exists())
+
+    def test_free_plan_limit_message_says_what_to_change(self):
+        message = api_source.apify_empty_run_message("free user item limit exceeded", 20)
+        self.assertIn("MAX_PROFILES_PER_RUN=10", message)
+
     def test_member_id_urls_keep_their_case_and_results_are_matched_back(self):
         # Short-mode search names people by case-sensitive member id; the
         # profile comes back under the public URL.

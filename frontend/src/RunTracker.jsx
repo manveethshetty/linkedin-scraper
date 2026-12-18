@@ -182,6 +182,7 @@ function RunSummary({ run }) {
   if (stats.profiles_fetched != null) parts.push(plural(stats.profiles_fetched, 'new profile'));
   if (stats.already_stored) parts.push(`${stats.already_stored} already on file`);
   if (stats.assessed != null) parts.push(`${stats.assessed} assessed by Gemini`);
+  if (stats.screened_out) parts.push(`${stats.screened_out} unrelated on file skipped`);
   if (stats.daily_limit_reached) parts.push('daily profile limit reached');
   return (
     <div className="run-summary" role="status">

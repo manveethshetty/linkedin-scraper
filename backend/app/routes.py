@@ -6,9 +6,10 @@ from flask import Blueprint, current_app, jsonify, request
 from .extensions import db
 from sqlalchemy import func, inspect, text
 
-from .models import BlockedProfile, Candidate, RoleScore, Search, SearchRun
+from .models import BlockedProfile, Candidate, RoleScore, RoleScreening, Search, SearchRun
 from .services.privacy import remove_candidate_artifacts
 from .services.runs import (
+    active_run,
     enqueue_search_run,
     latest_run,
     serialize_run,
@@ -146,6 +147,39 @@ def list_searches():
             ]
         }
     )
+
+
+@api.delete("/searches/<search_id>")
+def delete_search(search_id):
+    search = db.session.get(Search, search_id)
+    if search is None:
+        return _error("Search not found.", 404)
+    if active_run(search_id) is not None:
+        return _error("Wait for this search to finish before deleting it.", 409)
+    try:
+        role_query = normalize_role_query(search.technical_role)
+        # Explicitly remove runs so this also works with SQLite databases
+        # that do not enforce ON DELETE CASCADE.
+        SearchRun.query.filter_by(search_id=search_id).delete(synchronize_session=False)
+        db.session.delete(search)
+        db.session.flush()
+        # Scores are shared across locations for the same role. Remove them
+        # only when no saved search for that role still needs them.
+        has_same_role = any(
+            normalize_role_query(saved.technical_role) == role_query
+            for saved in Search.query.all()
+        )
+        if not has_same_role:
+            RoleScore.query.filter_by(role_query=role_query).delete(synchronize_session=False)
+            RoleScreening.query.filter_by(role_query=role_query).delete(
+                synchronize_session=False
+            )
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception("Could not delete the saved search.")
+        return _error("Could not delete the saved search.", 500)
+    return jsonify({"deleted": True, "search_id": search_id})
 
 
 @api.get("/scraper/status")

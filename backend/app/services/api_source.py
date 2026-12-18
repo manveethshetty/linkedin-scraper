@@ -215,6 +215,7 @@ def _report(on_progress, message, **details):
 class ApifyClient:
     def __init__(self):
         self.token = dp.env_key("APIFY_API_TOKEN", "Apify")
+        self.last_status_message = ""
 
     def headers(self):
         return {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"}
@@ -255,6 +256,7 @@ class ApifyClient:
                 ).get("data")
                 or {}
             )
+        self.last_status_message = str(run.get("statusMessage") or "")
         if run.get("status") != "SUCCEEDED":
             raise dp.ProviderError(f"Apify: the {actor.split('~')[1]} run ended {run.get('status')}.")
         items = dp.request_json(
@@ -352,7 +354,7 @@ def _search_apify(criteria, allowed, gatherer, progress, on_progress):
         {"urls": [url for url, _ in requests_by_url.values()], "profileScraperMode": PROFILE_MODE},
         on_wait=lambda: _report(on_progress, fetching),
     )
-    records, errors = [], []
+    records, errors, unusable = [], [], 0
     for item in profiles:
         # Each result names the URL it was asked for; its own linkedinUrl is
         # the public one, which differs from the member-id URL we sent.
@@ -369,18 +371,50 @@ def _search_apify(criteria, allowed, gatherer, progress, on_progress):
             continue  # A blocked person is never returned or stored.
         record = dp.ApifyHarvest.record(item)
         record["linkedin_member_id"] = member_id_of(hit) or member_id_of(item)
+        if not usable(record):
+            unusable += 1
+            continue
         records.append(record)
-    _record_usage(len(records))
+    _record_usage(len(records) + unusable)  # Apify charged for both.
+    if unusable:
+        _report(on_progress, f"Skipped {unusable} profiles with missing or invalid data")
     _report(on_progress, f"Fetched {len(records)} of {len(new)} profiles",
             stage="fetch", done=len(records), total=len(new),
             stats={"profiles_fetched": len(records)})
     if errors and not records:
         # Nothing was charged for these; re-read the page next run.
         raise dp.ProviderError(f"Apify: no profile could be fetched ({errors[0]}).")
+    if not profiles:
+        # A "succeeded" run with no results at all: Apify's free plan does
+        # this when asked for more than 10 profiles in one run.
+        raise dp.ProviderError(apify_empty_run_message(client.last_status_message, len(new)))
     if errors:
         _report(on_progress, f"Apify: {len(errors)} profiles could not be fetched")
     progress.commit()
     return records, False
+
+
+def apify_empty_run_message(status_message, asked):
+    if "limit" in status_message.lower():
+        return (
+            f"Apify returned no profiles ({status_message}). Its free plan fetches at "
+            f"most 10 profiles per run and {asked} were asked for: set "
+            "MAX_PROFILES_PER_RUN=10 in .env, or upgrade the Apify plan."
+        )
+    detail = f" ({status_message})" if status_message else ""
+    return f"Apify returned no profiles for {asked} people{detail}."
+
+
+def usable(record):
+    """A record the app can store: checked here so one odd profile cannot fail
+    the run after the others were paid for."""
+    from .search import CandidateDataError, normalize_candidate
+
+    try:
+        normalize_candidate(record)
+    except CandidateDataError:
+        return False
+    return True
 
 
 def member_id_of(item):
@@ -446,8 +480,9 @@ def _search_linkedin_master(criteria, allowed, gatherer, progress, on_progress):
                 stage="fetch", done=position - 1, total=len(new),
                 stats={"new_people": len(new)})
         record, _, _ = api.fetch_record(hit, notes)
-        records.append(record)
         _record_usage(1)
+        if usable(record):
+            records.append(record)
     _report(on_progress, f"Fetched {len(records)} profiles", stage="fetch",
             done=len(records), total=max(len(new), 1),
             stats={"profiles_fetched": len(records)})

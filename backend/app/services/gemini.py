@@ -1,5 +1,6 @@
 import json
 import os
+import time
 
 from google import genai
 from google.genai import types
@@ -22,6 +23,31 @@ def _describe(error):
 
 class GeminiServiceError(Exception):
     pass
+
+
+# Rate limits (429) and brief outages (5xx) usually clear within a minute;
+# waiting is far cheaper than failing a run whose profiles were already paid
+# for. Other errors (bad key, retired model) fail at once.
+TRANSIENT_CODES = {429, 500, 502, 503, 504}
+RETRY_WAITS_SECONDS = (10, 30, 60)
+
+
+def _is_transient(error):
+    code = getattr(error, "code", None)
+    if code in TRANSIENT_CODES:
+        return True
+    text = str(error)
+    return "RESOURCE_EXHAUSTED" in text or "UNAVAILABLE" in text
+
+
+def _generate(client, **request):
+    for wait in (*RETRY_WAITS_SECONDS, None):
+        try:
+            return client.models.generate_content(**request)
+        except Exception as error:
+            if wait is None or not _is_transient(error):
+                raise
+            time.sleep(wait)
 
 
 ASSESSMENT_SCHEMA = {
@@ -108,7 +134,8 @@ def assess_role_match(technical_role, candidate):
     last_validation_error = None
     for _ in range(2):
         try:
-            response = client.models.generate_content(
+            response = _generate(
+                client,
                 model=os.getenv("GEMINI_MODEL", DEFAULT_MODEL),
                 contents=prompt,
                 config=types.GenerateContentConfig(
@@ -138,4 +165,80 @@ def assess_role_match(technical_role, candidate):
 
     raise GeminiServiceError(
         "Gemini returned invalid assessment JSON after 2 attempts."
+    ) from last_validation_error
+
+
+SCREENING_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "relevant_ids": {"type": "array", "items": {"type": "integer"}},
+    },
+    "required": ["relevant_ids"],
+    "additionalProperties": False,
+}
+
+
+def screen_for_role(technical_role, people):
+    """Quick shortlist: which people's job titles fit the role or a closely
+    related field. people is a list of {"current_role", "past_titles"}; the
+    result is the set of their indexes judged relevant. Only titles are sent:
+    no names or other profile data."""
+    if not people:
+        return set()
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise GeminiServiceError("Set GEMINI_API_KEY in the project .env file.")
+    listed = [
+        {
+            "id": index,
+            "current_title": person.get("current_role"),
+            "past_titles": list(person.get("past_titles") or [])[:6],
+        }
+        for index, person in enumerate(people)
+    ]
+    prompt = (
+        "You shortlist people for a recruiter using only their job titles. For "
+        "each person, decide whether their career is in the same field as the "
+        "requested role or a closely related one, so they could plausibly fit "
+        "it. Related fields count: for an ML Engineer role, AI Engineer, GenAI "
+        "Engineer, Data Scientist and Deep Learning Engineer are relevant. A "
+        "different discipline is not, even if the titles share words like "
+        "'engineer' or 'developer': for an ML Engineer role, QA or test "
+        "engineers, sales, HR and support staff are not relevant. Seniority "
+        "does not matter. A past title in the field counts. When unsure, "
+        "include the person. Return only JSON with relevant_ids: the ids of "
+        "the relevant people.\n\n"
+        f"Requested role:\n{technical_role}\n\n"
+        f"People:\n{json.dumps(listed, ensure_ascii=False)}"
+    )
+    try:
+        client = genai.Client(api_key=api_key)
+    except Exception as error:
+        raise GeminiServiceError(
+            f"Gemini client initialization failed ({type(error).__name__})."
+        ) from error
+    last_validation_error = None
+    for _ in range(2):
+        try:
+            response = _generate(
+                client,
+                model=os.getenv("GEMINI_MODEL", DEFAULT_MODEL),
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_json_schema=SCREENING_SCHEMA,
+                    temperature=0,
+                ),
+            )
+            result = json.loads(response.text or "")
+            validate(instance=result, schema=SCREENING_SCHEMA)
+            return {i for i in result["relevant_ids"] if 0 <= i < len(people)}
+        except (json.JSONDecodeError, ValidationError, TypeError) as error:
+            last_validation_error = error
+        except Exception as error:
+            raise GeminiServiceError(
+                f"Gemini shortlist failed ({_describe(error)})."
+            ) from error
+    raise GeminiServiceError(
+        "Gemini returned an invalid shortlist after 2 attempts."
     ) from last_validation_error

@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app import create_app
 from app.extensions import db
-from app.models import BlockedProfile, Candidate, RoleScore, SearchRun
+from app.models import BlockedProfile, Candidate, RoleScore, RoleScreening, Search, SearchRun
 from app.services.candidate_source import VerificationRequiredError
 from app.services.gemini import GeminiServiceError
 from app.services import scraper_status
@@ -56,7 +56,21 @@ def make_candidate(handle, **overrides):
     }
 
 
+def everyone_relevant(role, people):
+    return set(range(len(people)))
+
+
 class SearchServiceTests(unittest.TestCase):
+    def setUp(self):
+        # Never reach the real Gemini API: the title shortlist marks everyone
+        # relevant unless a test patches it itself.
+        patcher = patch("app.services.search.screen_for_role", side_effect=everyone_relevant)
+        self.screen = patcher.start()
+        self.addCleanup(patcher.stop)
+        env = patch.dict(os.environ, {"GEMINI_API_KEY": ""})
+        env.start()
+        self.addCleanup(env.stop)
+
     def test_missing_optional_fields_reach_candidate_details(self):
         app = create_app(TEST_CONFIG)
         record = make_candidate(
@@ -498,6 +512,54 @@ class SearchServiceTests(unittest.TestCase):
         self.assertEqual(listing[0]["run"]["status"], "completed")
         self.assertEqual(listing[0]["criteria"]["work_location"], "Mangaluru")
 
+    def test_delete_search_removes_history_and_runs_but_keeps_candidates(self):
+        app = create_app(TEST_CONFIG)
+        with app.test_client() as client, patch(
+            "app.services.search.search_candidates", return_value=[make_candidate("asha")]
+        ), patch("app.services.search.assess_role_match", return_value=ASSESSMENT):
+            created = client.post("/api/search", json=PAYLOAD).get_json()
+            search_id = created["search_id"]
+            candidate_id = created["candidates"][0]["candidate_id"]
+            response = client.delete(f"/api/searches/{search_id}")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.get_json(), {"deleted": True, "search_id": search_id})
+            self.assertEqual(client.get("/api/searches").get_json()["searches"], [])
+            self.assertEqual(client.get(f"/api/search/{search_id}/candidates").status_code, 404)
+            self.assertEqual(client.get(f"/api/candidates/{candidate_id}").status_code, 200)
+            self.assertEqual(client.delete(f"/api/searches/{search_id}").status_code, 404)
+        with app.app_context():
+            self.assertEqual(Search.query.count(), 0)
+            self.assertEqual(SearchRun.query.count(), 0)
+            self.assertEqual(Candidate.query.count(), 1)
+            self.assertEqual(RoleScore.query.count(), 0)
+
+    def test_active_search_cannot_be_deleted(self):
+        app = create_app(TEST_CONFIG)
+        with app.app_context():
+            saved = Search(criteria_hash="active", technical_role="AI Engineer", minimum_experience=0, work_location="Mangaluru")
+            db.session.add(saved)
+            db.session.flush()
+            search_id = saved.id
+            db.session.add(SearchRun(search_id=search_id, status="running"))
+            db.session.commit()
+        with app.test_client() as client:
+            response = client.delete(f"/api/searches/{search_id}")
+            self.assertEqual(response.status_code, 409)
+        with app.app_context():
+            self.assertIsNotNone(db.session.get(Search, search_id))
+
+    def test_delete_one_location_keeps_scores_for_same_role_elsewhere(self):
+        app = create_app(TEST_CONFIG)
+        with app.test_client() as client, patch(
+            "app.services.search.search_candidates", return_value=[make_candidate("asha")]
+        ), patch("app.services.search.assess_role_match", return_value=ASSESSMENT):
+            first = client.post("/api/search", json=PAYLOAD).get_json()
+            second = client.post("/api/search", json={**PAYLOAD, "work_location": "Both"}).get_json()
+            self.assertEqual(client.delete(f"/api/searches/{first['search_id']}").status_code, 200)
+            self.assertEqual(len(client.get(f"/api/search/{second['search_id']}/candidates").get_json()["candidates"]), 1)
+        with app.app_context():
+            self.assertEqual(RoleScore.query.count(), 1)
+
     def test_scraper_status_counts_todays_profiles_only(self):
         app = create_app(TEST_CONFIG)
         with tempfile.TemporaryDirectory() as directory, patch.object(
@@ -608,6 +670,133 @@ class SearchServiceTests(unittest.TestCase):
                 body = client.post("/api/search", json=PAYLOAD).get_json()
         assess.assert_not_called()
         self.assertEqual(body["candidates"], [])
+
+    def _store(self, client, people, role="Tester"):
+        """Store people through a search for another role."""
+        with patch("app.services.search.search_candidates", return_value=people), patch(
+            "app.services.search.assess_role_match", return_value=ASSESSMENT
+        ):
+            client.post("/api/search", json={**PAYLOAD, "technical_role": role})
+
+    def test_only_stored_people_in_a_related_field_are_assessed(self):
+        app = create_app(TEST_CONFIG)
+        ai = make_candidate("ai-person", current_role="AI Engineer")
+        qa = make_candidate("qa-person", current_role="QA Engineer", employment_history=[
+            {"company": "Acme", "role": "Software Tester"}])
+
+        def shortlist(role, people):
+            return {i for i, person in enumerate(people) if "AI" in (person["current_role"] or "")}
+
+        with app.test_client() as client:
+            self._store(client, [ai, qa])
+            self.screen.side_effect = shortlist
+            with patch("app.services.search.search_candidates", return_value=[]), patch(
+                "app.services.search.assess_role_match", return_value=ASSESSMENT
+            ) as assess:
+                body = client.post("/api/search", json=PAYLOAD).get_json()
+            # Only titles are sent to the shortlist.
+            sent = self.screen.call_args.args[1]
+            self.assertEqual(sorted(sent, key=lambda p: p["current_role"]), [
+                {"current_role": "AI Engineer", "past_titles": []},
+                {"current_role": "QA Engineer", "past_titles": ["Software Tester"]},
+            ])
+            self.assertEqual(assess.call_count, 1)
+            self.assertEqual([c["name"] for c in body["candidates"]], ["Ai-Person"])
+            self.assertEqual(body["run"]["progress"]["stats"]["screened_out"], 1)
+
+            # Verdicts are remembered: no second shortlist call, no new scoring.
+            self.screen.reset_mock()
+            with patch("app.services.search.search_candidates", return_value=[]), patch(
+                "app.services.search.assess_role_match", return_value=ASSESSMENT
+            ) as assess:
+                client.post("/api/search", json=PAYLOAD)
+            self.screen.assert_not_called()
+            assess.assert_not_called()
+
+        with app.app_context():
+            verdicts = {s.linkedin_url.rsplit("/", 1)[1]: s.relevant
+                        for s in RoleScreening.query.filter_by(role_query="machine learning engineer")}
+        self.assertEqual(verdicts, {"ai-person": True, "qa-person": False})
+
+    def test_changed_job_titles_are_screened_again(self):
+        app = create_app(TEST_CONFIG)
+        with app.test_client() as client:
+            self._store(client, [make_candidate("mover", current_role="QA Engineer")])
+            self.screen.side_effect = lambda role, people: set()
+            with patch("app.services.search.search_candidates", return_value=[]), patch(
+                "app.services.search.assess_role_match", return_value=ASSESSMENT
+            ) as assess:
+                client.post("/api/search", json=PAYLOAD)
+            assess.assert_not_called()
+            # A new search for the first role brings back a changed profile.
+            self._store(client, [make_candidate("mover", current_role="ML Engineer")])
+            self.screen.side_effect = everyone_relevant
+            self.screen.reset_mock()
+            with patch("app.services.search.search_candidates", return_value=[]), patch(
+                "app.services.search.assess_role_match", return_value=ASSESSMENT
+            ) as assess:
+                client.post("/api/search", json=PAYLOAD)
+            self.assertEqual(self.screen.call_count, 1)
+            self.assertEqual(assess.call_count, 1)
+
+    def test_failed_shortlist_skips_stored_people_but_completes(self):
+        app = create_app(TEST_CONFIG)
+        with app.test_client() as client:
+            self._store(client, [make_candidate("stored")])
+            self.screen.side_effect = GeminiServiceError("quota")
+            with patch(
+                "app.services.search.search_candidates", return_value=[make_candidate("fresh")]
+            ), patch("app.services.search.assess_role_match", return_value=ASSESSMENT) as assess:
+                body = client.post("/api/search", json=PAYLOAD).get_json()
+        self.assertEqual(body["run"]["status"], "completed")
+        self.assertEqual(assess.call_count, 1)  # only the new person
+        self.assertEqual([c["name"] for c in body["candidates"]], ["Fresh"])
+        with app.app_context():
+            self.assertEqual(RoleScreening.query.count(), 0)
+
+    def test_people_the_search_returns_are_not_screened(self):
+        app = create_app(TEST_CONFIG)
+        with app.test_client() as client, patch(
+            "app.services.search.search_candidates",
+            return_value=[make_candidate("found", current_role="QA Engineer")],
+        ), patch("app.services.search.assess_role_match", return_value=ASSESSMENT) as assess:
+            client.post("/api/search", json=PAYLOAD)
+        self.screen.assert_not_called()
+        self.assertEqual(assess.call_count, 1)
+
+    def test_assessments_run_in_parallel_and_failures_keep_finished_work(self):
+        app = create_app(TEST_CONFIG)
+        people = [make_candidate(f"p{index}") for index in range(7)]
+        calls = []
+
+        def flaky(role, candidate):
+            calls.append(candidate["name"])
+            if candidate["name"] == "P5":
+                raise GeminiServiceError("down")
+            return ASSESSMENT
+
+        with app.test_client() as client, patch.dict(os.environ, {"GEMINI_CONCURRENCY": "3"}), patch(
+            "app.services.search.search_candidates", return_value=people
+        ), patch("app.services.search.assess_role_match", side_effect=flaky):
+            body = client.post("/api/search", json=PAYLOAD).get_json()
+        self.assertEqual(body["run"]["status"], "failed")
+        self.assertEqual(len(calls), len(set(calls)))  # nobody assessed twice
+        with app.app_context():
+            self.assertEqual(RoleScore.query.count(), len(calls) - 1)
+
+    def test_deleting_a_search_clears_its_role_screenings(self):
+        app = create_app(TEST_CONFIG)
+        with app.test_client() as client:
+            self._store(client, [make_candidate("stored")])
+            with patch("app.services.search.search_candidates", return_value=[]), patch(
+                "app.services.search.assess_role_match", return_value=ASSESSMENT
+            ):
+                search_id = client.post("/api/search", json=PAYLOAD).get_json()["search_id"]
+            with app.app_context():
+                self.assertEqual(RoleScreening.query.count(), 1)
+            self.assertEqual(client.delete(f"/api/searches/{search_id}").status_code, 200)
+        with app.app_context():
+            self.assertEqual(RoleScreening.query.count(), 0)
 
     def test_experience_is_a_filter_not_a_new_search(self):
         app = create_app(TEST_CONFIG)
