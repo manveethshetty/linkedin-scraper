@@ -31,6 +31,14 @@ The results page shows the run live: a percentage, the current stage, counts, an
 - **Backup:** the LinkedIn Master API on RapidAPI, used automatically when Apify fails or finds nobody.
 - **Limit:** at most 50 new profiles a day.
 
+## Candidate Bank
+
+**Candidate Bank** in the sidebar lists everyone stored in the database, whichever search found them. Filtering uses no Apify or Gemini credit.
+
+- **Filters:** experience range, location, company (current or past), job title or field, role fit, job hopper, current employment, and tags.
+- **Tags:** select people and use **Add tag** to group them under a name such as "December 2026".
+- **Reject:** marks people as rejected without deleting them. They are hidden on the Bank and on every search's results until you turn on **Show rejected**, and can be restored.
+
 ## Project layout
 
 | Path | What it is |

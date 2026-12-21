@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
-import { apiRequest } from '../api.js';
+import { apiRequest, applyTag, rejectCandidates, restoreCandidates, untag } from '../api.js';
 import {
   AlertIcon,
   ArrowLeftIcon,
   Avatar,
+  BanIcon,
   BriefcaseIcon,
   BuildingIcon,
   CheckCircleIcon,
@@ -12,10 +13,15 @@ import {
   LinkedinIcon,
   MapPinIcon,
   RecommendationTag,
+  RejectButton,
   ScoreBreakdown,
   ScoreRing,
   SkillChips,
   SparklesIcon,
+  TagIcon,
+  TagPicker,
+  UndoIcon,
+  XIcon,
 } from '../components.jsx';
 import {
   formatRange,
@@ -115,6 +121,66 @@ function Assessment({ candidate }) {
   );
 }
 
+/** Tags and reject/restore: what the talent acquisition team records. */
+function RecruiterActions({ candidate, allTags, onChanged }) {
+  const [error, setError] = useState('');
+  const ids = [candidate.candidate_id];
+  async function run(action) {
+    setError('');
+    try {
+      await action();
+      await onChanged();
+    } catch (requestError) {
+      setError(requestError.message);
+    }
+  }
+  return (
+    <section className="card section" aria-labelledby="recruiter-title">
+      <h2 id="recruiter-title" className="section-title"><TagIcon /> Tags and status</h2>
+      {candidate.tags?.length ? (
+        <ul className="tag-list">
+          {candidate.tags.map((tag) => (
+            <li key={tag.id} className="tag-chip">
+              <TagIcon className="icon icon-xs" /> {tag.name}
+              <button
+                className="icon-button" type="button" aria-label={`Remove tag ${tag.name}`}
+                onClick={() => run(() => untag(tag.id, ids))}
+              >
+                <XIcon className="icon icon-xs" />
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="muted-note no-top">No tags yet.</p>
+      )}
+      <div className="recruiter-buttons">
+        <TagPicker
+          tags={allTags.filter((tag) => !candidate.tags?.some((own) => own.id === tag.id))}
+          onApply={async (tag) => {
+            await applyTag(tag, ids);
+            await onChanged();
+          }}
+        />
+        {candidate.rejected ? (
+          <button
+            className="button button-secondary button-sm" type="button"
+            onClick={() => run(() => restoreCandidates(ids))}
+          >
+            <UndoIcon className="icon icon-sm" /> Restore
+          </button>
+        ) : (
+          <RejectButton onReject={async (reason) => {
+            await rejectCandidates(ids, reason);
+            await onChanged();
+          }} />
+        )}
+      </div>
+      {error && <p className="form-error" role="alert">{error}</p>}
+    </section>
+  );
+}
+
 export default function CandidateDetails() {
   const { candidateId } = useParams();
   const [params] = useSearchParams();
@@ -122,22 +188,31 @@ export default function CandidateDetails() {
   // The results page passes its "Minimum years" filter along.
   const yearsParam = params.get('years');
   const [loaded, setLoaded] = useState(null);
+  const [allTags, setAllTags] = useState([]);
   const [error, setError] = useState('');
+  const [reloadKey, setReloadKey] = useState(0);
 
   useEffect(() => {
     let active = true;
     const query = fromSearch ? `?search_id=${encodeURIComponent(fromSearch)}` : '';
-    apiRequest(`/api/candidates/${encodeURIComponent(candidateId)}${query}`)
-      .then((payload) => active && setLoaded(payload.candidate))
+    Promise.all([
+      apiRequest(`/api/candidates/${encodeURIComponent(candidateId)}${query}`),
+      apiRequest('/api/tags'),
+    ])
+      .then(([payload, tagPayload]) => {
+        if (!active) return;
+        setLoaded(payload.candidate);
+        setAllTags(tagPayload.tags);
+      })
       .catch((requestError) => active && setError(requestError.message));
     return () => {
       active = false;
     };
-  }, [candidateId, fromSearch]);
+  }, [candidateId, fromSearch, reloadKey]);
 
   const back = fromSearch
     ? <Link className="back-link" to={`/search/${fromSearch}`}><ArrowLeftIcon /> Back to results</Link>
-    : <Link className="back-link" to="/"><ArrowLeftIcon /> New search</Link>;
+    : <Link className="back-link" to="/candidate-bank"><ArrowLeftIcon /> Candidate Bank</Link>;
 
   if (error) {
     return (
@@ -173,6 +248,19 @@ export default function CandidateDetails() {
   return (
     <article className="details-page" aria-labelledby="candidate-name">
       {back}
+
+      {candidate.rejected && (
+        <div className="notice notice-warning" role="status">
+          <BanIcon className="icon notice-icon" />
+          <div>
+            <h2>Rejected {relativeTime(candidate.rejected_at)}</h2>
+            <p>
+              {candidate.rejection_reason ? `Reason: ${candidate.rejection_reason}. ` : ''}
+              Hidden from search results and the Candidate Bank until restored.
+            </p>
+          </div>
+        </div>
+      )}
 
       <header className="profile-hero">
         <div className="profile-hero-glow" aria-hidden="true" />
@@ -224,6 +312,11 @@ export default function CandidateDetails() {
         </div>
 
         <aside className="detail-side">
+          <RecruiterActions
+            candidate={candidate}
+            allTags={allTags}
+            onChanged={async () => setReloadKey((key) => key + 1)}
+          />
           {scored && (
             <section className="card section" aria-labelledby="score-title">
               <h2 id="score-title" className="section-title">Score breakdown</h2>

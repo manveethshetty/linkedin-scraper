@@ -14,6 +14,7 @@ import {
   ScoreRing,
   SkillChips,
   StatusBadge,
+  Toggle,
   UsersIcon,
 } from '../components.jsx';
 import RunTracker, { RunProblem } from '../RunTracker.jsx';
@@ -47,6 +48,7 @@ function CandidateCard({ candidate, rank, searchId, years, minRoleFit, index }) 
               {candidate.role_match < minRoleFit && (
                 <span className="low-fit-tag">Below role fit {minRoleFit}</span>
               )}
+              {candidate.rejected && <span className="flag flag-rejected">Rejected</span>}
             </div>
             <p className="card-role">
               <BriefcaseIcon className="icon icon-sm" />
@@ -98,16 +100,6 @@ function StatsStrip({ shown }) {
   );
 }
 
-function Toggle({ checked, onChange, children }) {
-  return (
-    <label className="toggle">
-      <input type="checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} />
-      <span className="toggle-track" aria-hidden="true" />
-      <span>{children}</span>
-    </label>
-  );
-}
-
 function SkeletonList() {
   return (
     <ol className="candidate-list" aria-hidden="true">
@@ -140,6 +132,8 @@ export default function SearchResults() {
   const [sortBy, setSortBy] = useState('score');
   // People below the role-fit cutoff are stored but left out unless asked for.
   const [showHidden, setShowHidden] = useState(false);
+  // Rejected people stay stored but are left out unless asked for.
+  const [showRejected, setShowRejected] = useState(false);
   const [visibleCount, setVisibleCount] = useState(RESULTS_PAGE);
 
   useEffect(() => {
@@ -151,7 +145,10 @@ export default function SearchResults() {
     let timer = null;
 
     function load() {
-      const query = showHidden ? '?include_hidden=1' : '';
+      const flags = new URLSearchParams();
+      if (showHidden) flags.set('include_hidden', '1');
+      if (showRejected) flags.set('include_rejected', '1');
+      const query = flags.toString() ? `?${flags}` : '';
       apiRequest(`/api/search/${encodeURIComponent(searchId)}/candidates${query}`)
         .then((payload) => {
           if (!active) return;
@@ -180,7 +177,7 @@ export default function SearchResults() {
       active = false;
       clearTimeout(timer);
     };
-  }, [searchId, reloadKey, showHidden]);
+  }, [searchId, reloadKey, showHidden, showRejected]);
 
   const candidates = result?.candidates || [];
   const years = Number(minYears) >= 0 ? Number(minYears) : 0;
@@ -203,7 +200,7 @@ export default function SearchResults() {
 
   useEffect(() => {
     setVisibleCount(RESULTS_PAGE);  // new filters start again from the top
-  }, [searchId, onlyLocation, onlyExperienced, sortBy, years, showHidden]);
+  }, [searchId, onlyLocation, onlyExperienced, sortBy, years, showHidden, showRejected]);
 
   async function runAgain() {
     setStarting(true);
@@ -240,6 +237,7 @@ export default function SearchResults() {
   const running = run && ACTIVE_STATUSES.includes(run.status);
   const filteredOut = candidates.length - shown.length;
   const lowFitCount = result.hidden_count ?? 0;
+  const rejectedCount = result.rejected_count ?? 0;
   const minRoleFit = result.min_role_fit ?? 0;
   const listed = shown.slice(0, visibleCount);
   const lastRun = run?.finished_at || run?.started_at;
@@ -273,7 +271,7 @@ export default function SearchResults() {
       <RunTracker run={run} />
       <RunProblem run={run} />
 
-      {(candidates.length > 0 || lowFitCount > 0) && (
+      {(candidates.length > 0 || lowFitCount > 0 || rejectedCount > 0) && (
         <>
           <StatsStrip shown={shown} />
           <div className="toolbar" role="group" aria-label="Filter and sort">
@@ -300,6 +298,11 @@ export default function SearchResults() {
                   Show {lowFitCount} below fit {minRoleFit}
                 </Toggle>
               )}
+              {(rejectedCount > 0 || showRejected) && (
+                <Toggle checked={showRejected} onChange={setShowRejected}>
+                  Show {rejectedCount} rejected
+                </Toggle>
+              )}
             </div>
             <label className="inline-field">
               <span>Sort</span>
@@ -313,6 +316,7 @@ export default function SearchResults() {
           <p className="toolbar-count" aria-live="polite">
             {shown.length > listed.length ? 'Showing top' : 'Showing'} {listed.length} of {shown.length}
             {!showHidden && lowFitCount > 0 && ` · ${lowFitCount} below role fit ${minRoleFit} hidden`}
+            {!showRejected && rejectedCount > 0 && ` · ${rejectedCount} rejected hidden`}
           </p>
         </>
       )}

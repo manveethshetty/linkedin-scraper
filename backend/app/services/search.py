@@ -583,6 +583,7 @@ def execute_saved_search(search, on_progress=None):
                 Candidate.last_seen_at.asc(), Candidate.created_at.asc()
             ).all()
             if _location_matches(candidate.work_location, criteria["work_location"])
+            and candidate.rejected_at is None
             and profile_url_hash(candidate.linkedin_url) not in blocked_hashes
         ]
         shortlisted, unrelated = _shortlist_stored(search, role_query, others, on_progress)
@@ -696,17 +697,35 @@ def min_role_fit():
 
 
 def hidden_count(search):
-    """People scored for the search's role but below the role-fit cutoff."""
-    return RoleScore.query.filter(
+    """People scored for the search's role but below the role-fit cutoff
+    (rejected people are counted by rejected_count instead)."""
+    return (
+        RoleScore.query.join(Candidate)
+        .filter(
+            RoleScore.role_query == normalize_role_query(search.technical_role),
+            RoleScore.ai_score < min_role_fit(),
+            Candidate.rejected_at.is_(None),
+        )
+        .count()
+    )
+
+
+def rejected_count(search, include_hidden=False):
+    """Rejected people the results would otherwise show."""
+    query = RoleScore.query.join(Candidate).filter(
         RoleScore.role_query == normalize_role_query(search.technical_role),
-        RoleScore.ai_score < min_role_fit(),
-    ).count()
+        Candidate.rejected_at.is_not(None),
+    )
+    if not include_hidden:
+        query = query.filter(RoleScore.ai_score >= min_role_fit())
+    return query.count()
 
 
-def search_results(search, include_hidden=False):
+def search_results(search, include_hidden=False, include_rejected=False):
     """People scored for the search's role, ranked for its criteria.
 
-    Role fit below MIN_ROLE_FIT is left out unless include_hidden is set.
+    Role fit below MIN_ROLE_FIT is left out unless include_hidden is set, and
+    rejected people unless include_rejected is set.
     """
     criteria = search_criteria(search)
     query = RoleScore.query.join(Candidate).filter(
@@ -714,6 +733,8 @@ def search_results(search, include_hidden=False):
     )
     if not include_hidden:
         query = query.filter(RoleScore.ai_score >= min_role_fit())
+    if not include_rejected:
+        query = query.filter(Candidate.rejected_at.is_(None))
     scores = query.all()
     results = [serialize_result(score.candidate, score, criteria) for score in scores]
     results.sort(
@@ -729,6 +750,13 @@ def serialize_candidate(candidate):
         "skills": candidate.skills or [],
         "employment_history": candidate.employment_history or [],
         "last_seen_at": candidate.last_seen_at.isoformat(),
+        "rejected": candidate.rejected_at is not None,
+        "rejected_at": candidate.rejected_at.isoformat() if candidate.rejected_at else None,
+        "rejection_reason": candidate.rejection_reason,
+        "tags": sorted(
+            ({"id": link.tag.id, "name": link.tag.name} for link in candidate.tag_links),
+            key=lambda tag: tag["name"].casefold(),
+        ),
     }
 
 

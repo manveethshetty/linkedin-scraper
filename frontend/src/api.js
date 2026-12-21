@@ -32,3 +32,33 @@ export function submitSearch(criteria) {
     },
   );
 }
+
+function postJson(path, body, method = 'POST') {
+  return apiRequest(path, { method, body: JSON.stringify(body) });
+}
+
+export function rejectCandidates(candidateIds, reason = '') {
+  return postJson('/api/candidates/reject', { candidate_ids: candidateIds, reason });
+}
+
+export function restoreCandidates(candidateIds) {
+  return postJson('/api/candidates/restore', { candidate_ids: candidateIds });
+}
+
+/** Tag people; a tag without an id is created first (or reused by name). */
+export async function applyTag(tag, candidateIds) {
+  let target = tag;
+  if (!target.id) {
+    target = (await postJson('/api/tags', { name: tag.name })).tag;
+  }
+  await postJson(`/api/tags/${encodeURIComponent(target.id)}/candidates`, { candidate_ids: candidateIds });
+  return target;
+}
+
+export function untag(tagId, candidateIds) {
+  return postJson(`/api/tags/${encodeURIComponent(tagId)}/candidates`, { candidate_ids: candidateIds }, 'DELETE');
+}
+
+export function deleteTag(tagId) {
+  return apiRequest(`/api/tags/${encodeURIComponent(tagId)}`, { method: 'DELETE' });
+}

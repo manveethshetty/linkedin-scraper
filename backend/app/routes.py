@@ -7,6 +7,16 @@ from .extensions import db
 from sqlalchemy import func, inspect, text
 
 from .models import BlockedProfile, Candidate, RoleScore, RoleScreening, Search, SearchRun
+from .services.candidate_bank import (
+    BankRequestError,
+    bank_listing,
+    create_tag,
+    delete_tag,
+    list_tags,
+    reject_candidates,
+    restore_candidates,
+    tag_candidates,
+)
 from .services.privacy import remove_candidate_artifacts
 from .services.runs import (
     active_run,
@@ -25,6 +35,7 @@ from .services.search import (
     search_results,
     hidden_count,
     min_role_fit,
+    rejected_count,
     serialize_candidate,
     serialize_score,
     validate_criteria,
@@ -90,10 +101,11 @@ def _run_search_request():
     )
 
 
-def _results(search, include_hidden=False):
+def _results(search, include_hidden=False, include_rejected=False):
     return {
-        "candidates": search_results(search, include_hidden),
+        "candidates": search_results(search, include_hidden, include_rejected),
         "hidden_count": hidden_count(search),
+        "rejected_count": rejected_count(search, include_hidden),
         "min_role_fit": min_role_fit(),
     }
 
@@ -108,7 +120,11 @@ def get_search_candidates(search_id):
             "search_id": search.id,
             "criteria": search_criteria(search),
             "run": serialize_run(latest_run(search.id)),
-            **_results(search, request.args.get("include_hidden") == "1"),
+            **_results(
+                search,
+                request.args.get("include_hidden") == "1",
+                request.args.get("include_rejected") == "1",
+            ),
         }
     )
 
@@ -202,6 +218,76 @@ def _search_for_role(role_query):
 def _search_id_for_role(role_query):
     search = _search_for_role(role_query)
     return search.id if search else None
+
+
+# --- Candidate Bank: every stored candidate, tags and reject ----------------
+
+
+@api.get("/candidates")
+def list_candidates():
+    try:
+        return jsonify(bank_listing(request.args))
+    except BankRequestError as error:
+        return _error(str(error), 400)
+
+
+@api.post("/candidates/reject")
+def reject():
+    try:
+        ids = reject_candidates(request.get_json(silent=True))
+    except BankRequestError as error:
+        return _error(str(error), 400)
+    return jsonify({"rejected": ids})
+
+
+@api.post("/candidates/restore")
+def restore():
+    try:
+        ids = restore_candidates(request.get_json(silent=True))
+    except BankRequestError as error:
+        return _error(str(error), 400)
+    return jsonify({"restored": ids})
+
+
+@api.get("/tags")
+def get_tags():
+    return jsonify({"tags": list_tags()})
+
+
+@api.post("/tags")
+def post_tag():
+    try:
+        tag, created = create_tag(request.get_json(silent=True))
+    except BankRequestError as error:
+        return _error(str(error), 400)
+    return jsonify({"tag": tag}), 201 if created else 200
+
+
+@api.delete("/tags/<tag_id>")
+def remove_tag(tag_id):
+    if not delete_tag(tag_id):
+        return _error("Tag not found.", 404)
+    return jsonify({"deleted": True, "tag_id": tag_id})
+
+
+@api.post("/tags/<tag_id>/candidates")
+def add_tag_to_candidates(tag_id):
+    return _tag_change(tag_id, add=True)
+
+
+@api.delete("/tags/<tag_id>/candidates")
+def remove_tag_from_candidates(tag_id):
+    return _tag_change(tag_id, add=False)
+
+
+def _tag_change(tag_id, add):
+    try:
+        count = tag_candidates(tag_id, request.get_json(silent=True), add=add)
+    except BankRequestError as error:
+        return _error(str(error), 400)
+    if count is None:
+        return _error("Tag not found.", 404)
+    return jsonify({"tag_id": tag_id, "candidates": count})
 
 
 @api.get("/candidates/<candidate_id>")

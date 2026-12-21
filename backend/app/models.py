@@ -41,6 +41,10 @@ class Candidate(db.Model):
         default=utc_now,
         onupdate=utc_now,
     )
+    # Rejected by a recruiter: hidden from the Candidate Bank and from search
+    # results by default, never deleted (deletion is the privacy route).
+    rejected_at = db.Column(db.DateTime(timezone=True))
+    rejection_reason = db.Column(db.Text)
 
     role_scores = db.relationship(
         "RoleScore",
@@ -49,6 +53,11 @@ class Candidate(db.Model):
     )
     role_screenings = db.relationship(
         "RoleScreening",
+        back_populates="candidate",
+        cascade="all, delete-orphan",
+    )
+    tag_links = db.relationship(
+        "CandidateTag",
         back_populates="candidate",
         cascade="all, delete-orphan",
     )
@@ -125,6 +134,51 @@ class RoleScreening(db.Model):
     )
 
     candidate = db.relationship("Candidate", back_populates="role_screenings")
+
+
+class Tag(db.Model):
+    """A recruiter's label for a group of candidates, such as "December 2026"."""
+
+    __tablename__ = "tags"
+
+    id = db.Column(db.String(36), primary_key=True, default=lambda: str(uuid4()))
+    name = db.Column(db.String(60), nullable=False)
+    # Case-folded, collapsed name: "december  2026" reuses "December 2026".
+    name_key = db.Column(db.String(60), nullable=False, unique=True)
+    created_at = db.Column(
+        db.DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+    candidate_links = db.relationship(
+        "CandidateTag",
+        back_populates="tag",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+
+
+class CandidateTag(db.Model):
+    __tablename__ = "candidate_tags"
+
+    linkedin_url = db.Column(
+        db.Text,
+        db.ForeignKey(
+            "candidates.linkedin_url", ondelete="CASCADE", onupdate="CASCADE"
+        ),
+        primary_key=True,
+    )
+    tag_id = db.Column(
+        db.String(36),
+        db.ForeignKey("tags.id", ondelete="CASCADE"),
+        primary_key=True,
+        index=True,
+    )
+    tagged_at = db.Column(
+        db.DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+    candidate = db.relationship("Candidate", back_populates="tag_links")
+    tag = db.relationship("Tag", back_populates="candidate_links")
 
 
 class SearchRun(db.Model):
