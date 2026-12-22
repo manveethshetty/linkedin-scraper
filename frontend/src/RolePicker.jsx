@@ -1,22 +1,71 @@
-import { useId, useState } from 'react';
+import { useEffect, useId, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { CheckIcon, PlusIcon, XIcon } from './components.jsx';
-import { matchRoles } from './roles.js';
+import { groupRoles, matchRoles } from './roles.js';
+
+const titleCount = (role) => {
+  const count = role.titles.length;
+  return count ? `${count} related title${count === 1 ? '' : 's'}` : 'No related titles';
+};
 
 /**
  * Role field: type to find a Role Master role by name, related title or
- * keyword. Picking one calls onPickRole; anything typed can still be used
- * as it is (recruiters may search a role that is not in the list).
+ * keyword. With nothing typed, or after browseRef.current() (the Browse all
+ * roles button), it lists every role by department, so nobody has to know
+ * a name. Picking one calls onPickRole; anything typed can still be used as
+ * it is (recruiters may search a role that is not in the list).
  */
-export function RoleCombobox({ id, value, onType, onPickRole, roles, invalid, describedBy, placeholder }) {
+export function RoleCombobox({ id, value, onType, onPickRole, roles, departments, browseRef, invalid, describedBy, placeholder }) {
   const [open, setOpen] = useState(false);
+  const [browsing, setBrowsing] = useState(false);
   const [active, setActive] = useState(-1);
   const listId = useId();
-  const matches = open ? matchRoles(roles, value) : [];
+  const inputRef = useRef(null);
+  const groups = useMemo(() => groupRoles(roles, departments), [roles, departments]);
+  const browse = browsing || !value.trim();
+  // One flat list of options for the keyboard; headings are only drawn.
+  const matches = !open ? [] : browse
+    ? groups.flatMap((group) => group.roles.map((role) => ({ role, reason: '' })))
+    : matchRoles(roles, value);
+
+  useImperativeHandle(browseRef, () => () => {
+    setBrowsing(true);
+    setOpen(true);
+    setActive(-1);
+    inputRef.current?.focus();
+  }, []);
+
+  function close() {
+    setOpen(false);
+    setBrowsing(false);
+    setActive(-1);
+  }
 
   function pick(match) {
     onPickRole(match.role);
-    setOpen(false);
-    setActive(-1);
+    close();
+  }
+
+  function renderOption(match, index) {
+    return (
+      <li
+        key={match.role.id}
+        id={`${listId}-${index}`}
+        role="option"
+        aria-selected={index === active}
+        className={`combo-option${index === active ? ' is-active' : ''}`}
+        // mousedown, not click: the input's blur would close the list first.
+        onMouseDown={(event) => {
+          event.preventDefault();
+          pick(match);
+        }}
+        onMouseEnter={() => setActive(index)}
+      >
+        <span className="combo-name">{match.role.name}</span>
+        <span className="combo-meta">
+          {browse ? titleCount(match.role) : `${match.reason ? `matches “${match.reason}” · ` : ''}${match.role.department}`}
+        </span>
+      </li>
+    );
   }
 
   function onKeyDown(event) {
@@ -32,15 +81,21 @@ export function RoleCombobox({ id, value, onType, onPickRole, roles, invalid, de
       pick(matches[active]);
     } else if (event.key === 'Escape' && open) {
       event.preventDefault();
-      setOpen(false);
-      setActive(-1);
+      close();
     }
   }
 
+  // Keep the keyboard's option in view in the long browse list.
+  useEffect(() => {
+    if (active >= 0) document.getElementById(`${listId}-${active}`)?.scrollIntoView({ block: 'nearest' });
+  }, [active, listId]);
+
   const showList = open && matches.length > 0;
+  let index = 0;
   return (
     <div className="combo">
       <input
+        ref={inputRef}
         id={id}
         className="input"
         role="combobox"
@@ -55,35 +110,32 @@ export function RoleCombobox({ id, value, onType, onPickRole, roles, invalid, de
         value={value}
         onChange={(event) => {
           onType(event.target.value);
+          setBrowsing(false);
           setOpen(true);
           setActive(-1);
         }}
         onFocus={() => setOpen(true)}
-        onBlur={() => setOpen(false)}
+        onClick={() => setOpen(true)}
+        onBlur={close}
         onKeyDown={onKeyDown}
       />
       {showList && (
-        <ul className="combo-list" id={listId} role="listbox" aria-label="Roles from the Role Master">
-          {matches.map((match, index) => (
-            <li
-              key={match.role.id}
-              id={`${listId}-${index}`}
-              role="option"
-              aria-selected={index === active}
-              className={`combo-option${index === active ? ' is-active' : ''}`}
-              // mousedown, not click: the input's blur would close the list first.
-              onMouseDown={(event) => {
-                event.preventDefault();
-                pick(match);
-              }}
-              onMouseEnter={() => setActive(index)}
-            >
-              <span className="combo-name">{match.role.name}</span>
-              <span className="combo-meta">
-                {match.reason ? `matches “${match.reason}” · ` : ''}{match.role.department}
-              </span>
-            </li>
-          ))}
+        <ul
+          className={`combo-list${browse ? ' is-browsing' : ''}`}
+          id={listId}
+          role="listbox"
+          aria-label={browse ? 'All roles in the Role Master' : 'Roles from the Role Master'}
+        >
+          {browse
+            ? groups.map((group) => (
+              <li key={group.department} role="presentation" className="combo-section">
+                <div className="combo-group" role="presentation">{group.department}</div>
+                <ul role="presentation" className="combo-section-list">
+                  {group.roles.map((role) => renderOption({ role, reason: '' }, index++))}
+                </ul>
+              </li>
+            ))
+            : matches.map((match, i) => renderOption(match, i))}
         </ul>
       )}
     </div>

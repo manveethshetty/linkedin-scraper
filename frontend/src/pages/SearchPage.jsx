@@ -1,5 +1,5 @@
-import { useMemo, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { submitSearch } from '../api.js';
 import { RoleCombobox, TitleChips } from '../RolePicker.jsx';
 import { findRole, suggestTitles, titleOptions, useRoles } from '../roles.js';
@@ -27,7 +27,10 @@ export default function SearchPage() {
   const navigate = useNavigate();
   const { searches, setSearches, error: listError, reload } = useSearches();
   const [role, setRole] = useState('');
-  const { roles } = useRoles();
+  const { roles, departments } = useRoles();
+  const browseRoles = useRef(null);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const linkedRole = searchParams.get('role');
   // Related titles ticked for this search, and Gemini's suggestions for a
   // role that is not in the Role Master.
   // Ticks belong to the role they were made for: typing another role starts
@@ -85,6 +88,20 @@ export default function SearchPage() {
     setSuggestError('');
     clearError('role');
   }
+
+  // "Find candidates" on the Role Master opens /?role=<name>: fill the role
+  // in, drop the parameter (so a reload keeps the form), and leave the
+  // recruiter on the one field still empty.
+  useEffect(() => {
+    if (linkedRole === null || !roles) return;
+    const picked = findRole(roles, linkedRole);
+    if (picked) chooseRole(picked.name);
+    else changeRole(linkedRole.trim());
+    setSearchParams({}, { replace: true });
+    document.getElementById('field-profiles')?.focus();
+    // chooseRole and changeRole only set state; run once per link.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [linkedRole, roles]);
 
   function toggleTitle(title) {
     setTicked((current) => {
@@ -164,11 +181,24 @@ export default function SearchPage() {
       <form className="panel search-form" onSubmit={handleSubmit} noValidate aria-label="New candidate search">
         <div className="search-grid">
           <div className="field field-role">
-            <label className="field-label" htmlFor="field-role">Role</label>
+            <div className="field-label-row">
+              <label className="field-label" htmlFor="field-role">Role</label>
+              <button
+                className="link-button link-button-sm"
+                type="button"
+                // mousedown: keep focus in the Role box so its list stays open.
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => browseRoles.current?.()}
+              >
+                Browse all roles
+              </button>
+            </div>
             <RoleCombobox
               id="field-role"
               value={role}
               roles={roles}
+              departments={departments}
+              browseRef={browseRoles}
               onType={changeRole}
               onPickRole={(picked) => chooseRole(picked.name)}
               placeholder="Type a role or skill, e.g. Java"

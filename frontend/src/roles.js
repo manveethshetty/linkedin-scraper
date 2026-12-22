@@ -87,6 +87,24 @@ function wordStarts(text, query) {
   return text.split(/[\s/.\-]+/).some((word) => word.startsWith(query));
 }
 
+/**
+ * Roles grouped by department, for browsing the whole list: departments in
+ * the order given (the Role Master's), then any others; roles A–Z.
+ */
+export function groupRoles(roles, departments = []) {
+  if (!roles) return [];
+  const order = [...departments];
+  for (const role of roles) if (!order.includes(role.department)) order.push(role.department);
+  return order
+    .map((department) => ({
+      department,
+      roles: roles
+        .filter((role) => role.department === department)
+        .sort((a, b) => a.name.localeCompare(b.name)),
+    }))
+    .filter((group) => group.roles.length);
+}
+
 /** Titles a recruiter can tick for a role: its own variants, then related roles. */
 export function titleOptions(role) {
   if (!role) return [];

@@ -155,6 +155,7 @@ em, i { font-style: normal; }
 .icon-button-sm { width: 24px; height: 24px; }
 .link-button { padding: 4px 0; color: var(--accent); background: none; border: 0; font-weight: 500; }
 .link-button:hover { text-decoration: underline; }
+.link-button-sm { padding: 0; font-size: 13px; }
 
 .toggle { display: inline-flex; align-items: center; gap: 8px; min-height: 36px; cursor: pointer; user-select: none; }
 .toggle input { position: absolute; opacity: 0; width: 1px; height: 1px; }
@@ -551,6 +552,12 @@ section > .state-error:not(:last-child) { margin-bottom: 16px; }
 .combo-option.is-active { background: var(--accent-soft); }
 .combo-name { font-weight: 500; }
 .combo-meta { color: var(--muted); font-size: 12.5px; }
+.combo-list.is-browsing { max-height: 380px; gap: 0; padding-top: 0; }
+.combo-section, .combo-section-list { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.combo-group {
+  position: sticky; top: 0; z-index: 1; padding: 10px 10px 4px; color: var(--muted); background: var(--panel);
+  font-size: 12px; font-weight: 600;
+}
 
 .title-panel { display: grid; gap: 10px; margin-top: 14px; padding: 14px 16px; background: #FAFBFC; border: 1px solid var(--border); border-radius: var(--radius); }
 .title-panel-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 16px; }
@@ -588,7 +595,7 @@ section > .state-error:not(:last-child) { margin-bottom: 16px; }
 .role-name { font-weight: 600; }
 .role-row .chip { font-size: 12px; }
 .role-related { color: var(--muted); font-size: 12.5px; }
-.role-row-actions { display: flex; gap: 8px; flex: none; }
+.role-row-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; flex: none; }
 
 .role-editor { display: grid; gap: 16px; }
 .role-editor-grid { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 12px; }

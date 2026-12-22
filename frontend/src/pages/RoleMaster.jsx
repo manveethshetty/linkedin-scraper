@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { ChipInput, TitleChips } from '../RolePicker.jsx';
 import { EmptyState, ErrorState, PlusIcon, SearchIcon, SkeletonRows, Toggle, UndoIcon } from '../components.jsx';
 import { createRole, setRoleArchived, suggestTitles, updateRole, useRoles } from '../roles.js';
@@ -195,7 +196,16 @@ function RoleRow({ role, onEdit, onArchive, busy }) {
       </div>
       <div className="role-row-actions">
         {!role.archived && (
-          <button className="button button-secondary button-sm" type="button" onClick={onEdit}>Edit</button>
+          <>
+            <Link
+              className="button button-primary button-sm"
+              to={`/?role=${encodeURIComponent(role.name)}`}
+              aria-label={`Find candidates for ${role.name}`}
+            >
+              <SearchIcon className="icon icon-sm" />Find candidates
+            </Link>
+            <button className="button button-secondary button-sm" type="button" onClick={onEdit}>Edit</button>
+          </>
         )}
         <button
           className="button button-secondary button-sm"
@@ -254,7 +264,7 @@ export default function RoleMaster() {
         <div>
           <h1>Role Master</h1>
           <p className="page-sub">
-            The roles recruiters pick on the Search page. Each one lists related LinkedIn titles that can be searched with it.
+            The roles recruiters pick on the Search page. Each one lists related LinkedIn titles that can be searched with it. Click Find candidates to search for a role.
           </p>
         </div>
         {editing !== 'new' && (
