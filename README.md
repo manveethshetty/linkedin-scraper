@@ -95,6 +95,8 @@ TalentScout runs on a single Ubuntu VPS: nginx serves the built app, gunicorn ru
 - the Cloudflare steps for DevOps;
 - updates and troubleshooting.
 
+Work happens on the `dev` branch; the server runs `prod`. Merge `dev` into `prod` to ship a change.
+
 ## Tests
 
 ```powershell

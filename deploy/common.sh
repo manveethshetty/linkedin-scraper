@@ -7,6 +7,8 @@ VENV=$APP_HOME/venv
 DB_NAME=talentscout
 DB_USER=talentscout
 HEALTH_URL=http://127.0.0.1/api/scraper/status
+# The branch the server runs. Work happens on dev; prod is what gets deployed.
+DEPLOY_BRANCH=${TALENTSCOUT_BRANCH:-prod}
 
 step() { printf '\n==> %s\n' "$*"; }
 fail() { printf 'Error: %s\n' "$*" >&2; exit 1; }
@@ -16,6 +18,19 @@ check_prerequisites() {
     [[ $EUID -eq 0 ]] || fail "run this with sudo."
     id "$APP_USER" >/dev/null 2>&1 || fail "the $APP_USER user does not exist yet (see deploy/README.md, step 2)."
     [[ -d $APP_DIR/.git ]] || fail "clone the repository to $APP_DIR first (see deploy/README.md, step 3)."
+}
+
+# Switch the clone to DEPLOY_BRANCH (a clone made from main moves over) and
+# fast-forward it to GitHub's copy.
+pull_deploy_branch() {
+    local b=$DEPLOY_BRANCH
+    as_app git -C "$APP_DIR" fetch -q origin "+refs/heads/$b:refs/remotes/origin/$b" \
+        || fail "could not fetch branch '$b' from GitHub."
+    if ! as_app git -C "$APP_DIR" show-ref --verify --quiet "refs/heads/$b"; then
+        as_app git -C "$APP_DIR" branch -q --track "$b" "origin/$b"
+    fi
+    as_app git -C "$APP_DIR" checkout -q "$b"
+    as_app git -C "$APP_DIR" merge -q --ff-only "origin/$b"
 }
 
 build_app() {

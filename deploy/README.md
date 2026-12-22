@@ -2,6 +2,8 @@
 
 This guide moves TalentScout from a developer laptop onto one Ubuntu server, with its PostgreSQL database on that same server. It covers everything from an empty VPS to a working app behind Cloudflare Zero Trust, plus updates, backups and troubleshooting.
 
+**Branches.** Work happens on `dev`. The server runs `prod`: `install.sh` clones it and `update.sh` pulls it. To ship a change, bring `dev` into `prod` (section 7), then run `update.sh`. `TALENTSCOUT_BRANCH=<branch>` before either script deploys another branch, for example to try `dev` on a test server.
+
 **Contents**
 
 1. [How it fits together](#1-how-it-fits-together)
@@ -61,7 +63,7 @@ nginx on 127.0.0.1:80
 | --- | --- |
 | `install.sh` | **The one command:** app user, deploy key, clone, then `setup.sh`, API keys and Cloudflare tunnel |
 | `setup.sh` | Server setup from a clone: packages, Node 22, database, `.env`, build, services, firewall |
-| `update.sh` | Pull the latest `main`, rebuild, restart |
+| `update.sh` | Pull the latest `prod`, rebuild, restart |
 | `common.sh` | Shared settings and steps for the scripts |
 | `talentscout.service` | systemd unit that runs gunicorn |
 | `nginx-talentscout.conf` | nginx site: built frontend plus `/api` proxy |
@@ -207,7 +209,7 @@ Copy the line that starts with `ssh-ed25519`, then on GitHub:
 #### Step 3: Clone the repository
 
 ```bash
-sudo -u talentscout git clone git@github.com:manveethshetty/linkedin-scraper.git /opt/talentscout/app
+sudo -u talentscout git clone --branch prod git@github.com:manveethshetty/linkedin-scraper.git /opt/talentscout/app
 ```
 
 The first time, SSH shows GitHub's key fingerprint and asks `Are you sure you want to continue connecting?`. Type `yes` only if the fingerprint matches one on [GitHub's SSH key fingerprints](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints) page.
@@ -400,7 +402,7 @@ sudo systemctl start talentscout
 When a new file appears in `backend/migrations/` (for example `009_something.sql`), apply it **before** restarting the new code:
 
 ```bash
-cd /opt/talentscout/app && sudo -u talentscout git pull --ff-only
+cd /opt/talentscout/app && sudo -u talentscout git pull --ff-only origin prod
 sudo -u postgres psql talentscout -v ON_ERROR_STOP=1 -f backend/migrations/009_something.sql
 sudo bash deploy/update.sh
 ```
@@ -499,7 +501,17 @@ The app itself needs no domain setting. The frontend and API share one origin.
 
 ## 7. Updating
 
-When new commits are on `main` on GitHub:
+First bring the tested work from `dev` into `prod`, on your laptop:
+
+```powershell
+git switch prod
+git pull
+git merge --ff-only dev
+git push
+git switch dev
+```
+
+Then on the VPS:
 
 ```bash
 sudo bash /opt/talentscout/app/deploy/update.sh
@@ -507,7 +519,7 @@ sudo bash /opt/talentscout/app/deploy/update.sh
 
 It does the following:
 1. **Checks for running searches.** It refuses while a search is queued or running, because a restart would fail it. Wait for it to finish, or run `sudo FORCE=1 bash …/update.sh`.
-2. **Pulls** `main` with `git pull --ff-only`.
+2. **Pulls** `prod`, fast-forward only. A clone that was on another branch, such as `main`, is moved to `prod`.
 3. **Reinstalls and rebuilds**: Python packages, then the frontend.
 4. **Reinstalls** the service, nginx and backup files, so changes to them take effect.
 5. **Restarts** the app and waits for the health check.

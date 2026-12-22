@@ -11,6 +11,7 @@
 set -euo pipefail
 
 REPO=git@github.com:manveethshetty/linkedin-scraper.git
+BRANCH=${TALENTSCOUT_BRANCH:-prod}   # the server runs prod; work happens on dev
 APP_USER=talentscout
 APP_HOME=/opt/talentscout
 APP_DIR=$APP_HOME/app
@@ -75,8 +76,13 @@ for key in json.load(sys.stdin)["ssh_keys"]:
 
 get_code() {
     if [[ -d $APP_DIR/.git ]]; then
-        step "Updating the code"
-        as_app git -C "$APP_DIR" pull --ff-only
+        step "Updating the code ($BRANCH)"
+        as_app git -C "$APP_DIR" fetch -q origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+        if ! as_app git -C "$APP_DIR" show-ref --verify --quiet "refs/heads/$BRANCH"; then
+            as_app git -C "$APP_DIR" branch -q --track "$BRANCH" "origin/$BRANCH"
+        fi
+        as_app git -C "$APP_DIR" checkout -q "$BRANCH"
+        as_app git -C "$APP_DIR" merge -q --ff-only "origin/$BRANCH"
         return
     fi
     [[ ! -e $APP_DIR ]] || fail "$APP_DIR exists but is not a git clone. Move it away and run this again."
@@ -99,8 +105,8 @@ EOF
         [[ -t 0 ]] || fail "add the key on GitHub, then run this again."
         read -rp "Press Enter once the key is added (Ctrl+C to stop)... " _
     done
-    step "Cloning the repository"
-    as_app git clone -q "$REPO" "$APP_DIR"
+    step "Cloning the repository ($BRANCH)"
+    as_app git clone -q --branch "$BRANCH" "$REPO" "$APP_DIR"
 }
 
 ask_for_api_keys() {

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Pull the latest main from GitHub, rebuild and restart.
+# Pull the latest prod branch from GitHub, rebuild and restart.
 #   sudo bash /opt/talentscout/app/deploy/update.sh
+# TALENTSCOUT_BRANCH=<branch> deploys another branch instead of prod.
 # Refuses while a search is queued or running (a restart would fail it);
 # FORCE=1 restarts anyway.
 set -euo pipefail
@@ -13,8 +14,8 @@ main() {
     check_prerequisites
     refuse_if_search_active
 
-    step "Pulling the latest main"
-    as_app git -C "$APP_DIR" pull --ff-only
+    step "Pulling the latest $DEPLOY_BRANCH"
+    pull_deploy_branch
 
     build_app
     install_configs
