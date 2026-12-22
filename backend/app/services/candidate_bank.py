@@ -28,7 +28,9 @@ JOB_HOPPER_MAX_AVG_MONTHS = 18
 SHORT_TERM_ROLE = re.compile(r"\b(intern|internship|trainee|apprentice)\b", re.IGNORECASE)
 
 LOCATIONS = ("mangaluru", "udupi", "elsewhere")
-SORTS = ("fit", "experience", "recent", "name")
+SORTS = ("fit", "experience", "recent", "name", "rejected")
+# show_rejected: "1" lists rejected people with everyone else, "only" lists just them.
+REJECTED_MODES = {"1": "include", "only": "only"}
 
 
 class BankRequestError(ValueError):
@@ -132,6 +134,13 @@ def _number(args, key, low=0, high=None):
     return value
 
 
+def _rejected_mode(args):
+    value = (args.get("show_rejected") or "").strip().lower()
+    if value and value not in REJECTED_MODES:
+        raise BankRequestError("show_rejected must be 1 or only.")
+    return REJECTED_MODES.get(value, "hide")
+
+
 def _choice(args, key, allowed):
     value = (args.get(key) or "").strip().lower()
     if value and value not in allowed:
@@ -161,7 +170,7 @@ def parse_filters(args):
         "job_hopper": _choice(args, "job_hopper", ("hide", "only")),
         "employment": _choice(args, "employment", ("employed", "not_employed")),
         "tags": {item for item in (args.get("tags") or "").split(",") if item},
-        "show_rejected": args.get("show_rejected") == "1",
+        "rejected_mode": _rejected_mode(args),
         "sort": _choice(args, "sort", SORTS) or "fit",
         "page": int(page),
     }
@@ -258,6 +267,12 @@ def _sort_key(sort):
                             row["candidate"].name.casefold())
     if sort == "name":
         return lambda row: row["candidate"].name.casefold()
+    if sort == "rejected":
+        # Most recently rejected first; people not rejected after them.
+        return lambda row: (row["candidate"].rejected_at is None,
+                            -(row["candidate"].rejected_at.timestamp()
+                              if row["candidate"].rejected_at else 0),
+                            row["candidate"].name.casefold())
     return lambda row: (none_last(row["fit"]), row["candidate"].name.casefold())
 
 
@@ -284,8 +299,10 @@ def bank_listing(args):
 
     matching = [row for row in rows if _matches(row, filters)]
     rejected = sum(1 for row in matching if row["candidate"].rejected_at is not None)
-    if not filters["show_rejected"]:
+    if filters["rejected_mode"] == "hide":
         matching = [row for row in matching if row["candidate"].rejected_at is None]
+    elif filters["rejected_mode"] == "only":
+        matching = [row for row in matching if row["candidate"].rejected_at is not None]
     matching.sort(key=_sort_key(filters["sort"]))
 
     page = filters["page"]

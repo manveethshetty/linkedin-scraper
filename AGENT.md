@@ -6,10 +6,8 @@ This repository is a full-stack recruiting application:
 
 - `frontend/` is a React 19 + Vite application for search criteria and the candidate dashboard.
 - `backend/` contains the Flask API, SQLAlchemy models, and candidate/search services.
-- `scraper/search.py` is the legacy standalone scraper entry point. It logs in with our own LinkedIn account, which LinkedIn flagged, so it only runs with `CANDIDATE_SOURCE=linkedin_scraper`. By default candidates come from APIs that use no LinkedIn account (`backend/app/services/api_source.py`: Apify, with the LinkedIn Master API on RapidAPI as backup).
-- The target workflow is: frontend search criteria -> n8n webhook or daily schedule -> ingestion service -> PostgreSQL and append-only daily CSV backup -> n8n/Gemini assessment -> PostgreSQL update -> frontend candidate dashboard.
-- n8n orchestrates ingestion and scheduled daily work; keep application logic and persistence in the appropriate service rather than duplicating it in workflows.
-- `n8n/search-webhook-workflow.json` forwards frontend searches to protected `POST /api/internal/search`; `n8n/daily-search-workflow.json` triggers protected `POST /api/internal/daily-search` daily. Both backend endpoints require `Authorization: Bearer <INTERNAL_API_TOKEN>`.
+- Candidates come from people-data APIs that use no LinkedIn account of ours (`backend/app/services/api_source.py`: Apify, with the LinkedIn Master API on RapidAPI as backup). The old Playwright scraper and the n8n workflows were removed; both are in git history.
+- The workflow is: frontend search form (criteria plus the number of profiles to fetch) -> `POST /api/search` queues a run -> background worker -> API source -> PostgreSQL -> Gemini assessment per role -> PostgreSQL update -> frontend results and Candidates list.
 - Generated data, browser state, virtual environments, and frontend build output are local artifacts and must not be committed.
 
 ## Working conventions
@@ -30,7 +28,6 @@ Python dependencies:
 
 ```powershell
 python -m pip install -r requirements.txt
-python -m playwright install
 ```
 
 Frontend dependencies:
@@ -44,13 +41,10 @@ npm run dev
 Copy `.env.example` to `.env` and configure at least `DATABASE_URL`. External integrations also require the relevant settings:
 
 - `GEMINI_API_KEY` and `GEMINI_MODEL`
-- `LINKEDIN_EMAIL` and `LINKEDIN_PASSWORD`
-- `INTERNAL_API_TOKEN`
+- `APIFY_API_TOKEN` and `RAPIDAPI_KEY`
+- `INTERNAL_API_TOKEN` (privacy deletion route)
 - `FRONTEND_ORIGIN`
 - `VITE_API_BASE_URL`
-- `VITE_N8N_SEARCH_WEBHOOK_URL` (optional; leave empty to submit searches directly to Flask)
-
-For n8n, set `BACKEND_API_BASE_URL` and `INTERNAL_API_TOKEN` in the n8n runtime environment, import the workflows under `n8n/`, then activate them. The daily workflow defaults to 04:00 in the n8n instance timezone.
 
 Use the existing `TESTING` and SQLite configuration pattern for Flask tests; do not require a real PostgreSQL database in unit tests.
 When deploying schema changes to an existing PostgreSQL database, apply the SQL migration in `backend/migrations/` before running the updated backend. `db.create_all()` does not alter existing tables.
@@ -90,13 +84,14 @@ cd frontend
 npm run build
 ```
 
-Tests use `unittest` and `unittest.mock.patch`. Prefer targeted tests under `backend/tests/` and patch external services, scraper calls, Gemini calls, network access, and database-sensitive behavior.
+Tests use `unittest` and `unittest.mock.patch`. Prefer targeted tests under `backend/tests/` and patch external services, candidate-source calls, Gemini calls, network access, and database-sensitive behavior.
 
 ## Implementation guidelines
 
 - Treat the normalized profile URL as the candidate's unique identity. Check PostgreSQL for an existing profile URL before fetching any profile; skip duplicates without making a profile request.
 - Use normalized, absolute HTTPS LinkedIn profile URLs when the source is LinkedIn.
-- For actual LinkedIn profile ingestion in the n8n-automated workflow, process no more than 50 profiles per day. Enforce the limit across the daily run, not separately per batch or retry.
+- Each search fetches at most the number of new profiles the recruiter enters on the search form (`profiles_to_fetch`, 1-500, required). There is no daily cap; never add a hidden default count.
+- A search's LinkedIn titles are `search_titles`: the role first, then related titles the recruiter ticked from the Role Master (`roles` table, seeded from `backend/app/data/role_catalog.json`). They go to Apify as one combined `currentJobTitles` search. Gemini still scores against the role alone, so scores stay comparable. Keep catalog titles free of seniority words and of titles broad enough to match other industries.
 - Obtain candidate information from candidate profile URLs. Extract from structured fields, DOM structure, or API JSON; do not rely on visually rendered text, screenshots, or OCR.
 - Validate and normalize external records before database writes or response serialization.
 - Upsert raw profile records in PostgreSQL using the unique profile URL. Persist each successfully processed candidate immediately so a crash does not lose completed work.
@@ -109,8 +104,8 @@ Tests use `unittest` and `unittest.mock.patch`. Prefer targeted tests under `bac
   - experience match: 35%
   - location match: 15%
 - Keep all candidate and search writes in SQLAlchemy transactions; roll back on application-level failures.
-- Protect `POST /api/internal/daily-search` with constant-time bearer token comparison.
+- Protect `/api/internal/*` routes with constant-time bearer token comparison.
 - Avoid live LinkedIn or Gemini calls in tests.
-- Preserve daily caps and incremental progress behavior in scraper/ingestion code, including across restart and retry.
+- Preserve incremental progress behavior in ingestion code (the saved search-page position), including across restart and retry.
 - Do not add `VITE_*` environment variables containing secrets.
 - Add or update tests for behavior changes and run the smallest relevant test command before broader validation.

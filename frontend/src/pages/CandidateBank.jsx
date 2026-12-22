@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   apiRequest,
   applyTag,
@@ -10,27 +10,63 @@ import {
 } from '../api.js';
 import {
   Avatar,
-  BriefcaseIcon,
-  BuildingIcon,
-  FilterIcon,
-  MapPinIcon,
+  CandidateFlags,
+  CheckIcon,
+  EmptyState,
+  ErrorState,
+  FilterButton,
   RejectButton,
+  ScoreBar,
   SearchIcon,
-  TagIcon,
+  SkeletonRows,
+  shouldOpenRow,
   TagPicker,
-  Toggle,
   UndoIcon,
-  UsersIcon,
+  TrashIcon,
   XIcon,
 } from '../components.jsx';
-import { formatYears, initials, plural, relativeTime, roleLabel, scoreTone } from '../format.js';
+import { formatYears, initials, plural, relativeTime, roleLabel } from '../format.js';
+import { useSearches } from '../SearchTable.jsx';
+import { useWorkspace } from '../workspace.jsx';
 
 const TEXT_FILTERS = ['q', 'company', 'title'];
+// show_rejected: '' active people only, 'only' rejected people only, '1' everyone.
+const STATUSES = [
+  ['', 'Active'],
+  ['only', 'Rejected'],
+  ['1', 'All'],
+];
 const LOCATIONS = [
   ['mangaluru', 'Mangaluru'],
   ['udupi', 'Udupi'],
   ['elsewhere', 'Elsewhere'],
 ];
+// The list opens on Mangaluru: no location in the URL means Mangaluru, and
+// "any" means every location.
+const DEFAULT_LOCATION = 'mangaluru';
+const LOCATION_CHOICES = [
+  ['', 'Mangaluru'],
+  ['udupi', 'Udupi'],
+  ['elsewhere', 'Elsewhere'],
+  ['any', 'Any location'],
+];
+
+function locationLabels(value) {
+  if (!value) return 'Mangaluru';
+  if (value === 'any') return 'Any location';
+  return value.split(',').map((key) => LOCATIONS.find(([k]) => k === key)?.[1] || key).join(', ');
+}
+
+/** The API query for a page of the list, with the default location applied. */
+function apiQuery(queryKey, page) {
+  const query = new URLSearchParams(queryKey);
+  const location = query.get('location');
+  if (!location) query.set('location', DEFAULT_LOCATION);
+  else if (location === 'any') query.delete('location');
+  query.set('page', String(page));
+  return query.toString();
+}
+const FIT_FLOORS = ['50', '60', '70', '80'];
 // Every URL parameter that narrows the list (sort and page do not).
 const FILTER_KEYS = [
   'q', 'min_years', 'max_years', 'location', 'company', 'current_company_only',
@@ -48,7 +84,7 @@ function useDebouncedParams(params, setParam) {
   );
   const timer = useRef(null);
   useEffect(() => {
-    // Back/forward or "Clear all" changed the URL: show its values, unless
+    // Back/forward or "Clear filters" changed the URL: show its values, unless
     // the recruiter is still typing (their text is about to be applied).
     if (timer.current) return;
     setDraft(Object.fromEntries(TEXT_FILTERS.map((key) => [key, params.get(key) || ''])));
@@ -62,246 +98,455 @@ function useDebouncedParams(params, setParam) {
       setParam(key, value.trim());
     }, 300);
   }
-  return [draft, change];
+  function setNow(key, value) {
+    clearTimeout(timer.current);
+    timer.current = null;
+    setDraft((current) => ({ ...current, [key]: value }));
+    setParam(key, value.trim());
+  }
+  return [draft, change, setNow];
 }
 
-function FilterPanel({ params, setParam, clearAll, facets, onDeleteTag, open }) {
-  const [draft, changeText] = useDebouncedParams(params, setParam);
-  const locations = listParam(params, 'location');
+function CheckRow({ checked, onChange, children, count }) {
+  return (
+    <label className="check-row">
+      <input type="checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} />
+      <span>{children}</span>
+      {count != null && <span className="menu-count">{count}</span>}
+    </label>
+  );
+}
+
+function RadioRows({ name, value, options, onChange }) {
+  return (
+    <div className="check-list" role="radiogroup">
+      {options.map(([optionValue, label]) => (
+        <label className="check-row" key={optionValue || 'default'}>
+          <input type="radio" name={name} checked={value === optionValue} onChange={() => onChange(optionValue)} />
+          <span>{label}</span>
+        </label>
+      ))}
+    </div>
+  );
+}
+
+function TagsFilter({ facets, selected, onToggle, onDelete }) {
+  const [confirming, setConfirming] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  if (confirming) {
+    return (
+      <div className="confirm">
+        <p className="popover-title">
+          Delete the tag “{confirming.name}”? It is removed from {plural(confirming.count, 'candidate')}; the candidates stay.
+        </p>
+        <div className="confirm-actions">
+          <button className="button button-secondary button-sm" type="button" autoFocus onClick={() => setConfirming(null)}>Cancel</button>
+          <button
+            className="button button-danger button-sm"
+            type="button"
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true);
+              setError('');
+              try {
+                await onDelete(confirming);
+                setConfirming(null);
+              } catch (requestError) {
+                setError(requestError.message);
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            {busy ? 'Deleting…' : 'Delete tag'}
+          </button>
+        </div>
+        {error && <p className="field-error" role="alert">{error}</p>}
+      </div>
+    );
+  }
+  if (!facets.tags.length) {
+    return <p className="popover-help">No tags yet. Select candidates and use Add tag to group them, for example “December 2026”.</p>;
+  }
+  return (
+    <div className="check-list">
+      {facets.tags.map((tag) => (
+        <div className="tag-row" key={tag.id}>
+          <CheckRow checked={selected.includes(tag.id)} onChange={() => onToggle(tag.id)} count={tag.count}>
+            {tag.name}
+          </CheckRow>
+          <button
+            className="icon-button icon-button-danger"
+            type="button"
+            aria-label={`Delete tag ${tag.name}`}
+            title={`Delete tag ${tag.name}`}
+            onClick={() => setConfirming(tag)}
+          >
+            <TrashIcon className="icon icon-sm" />
+          </button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** Job title: type to search; roles from past searches are suggested. */
+function TitleFilter({ text, onType, onPick, suggestions, close }) {
+  const [active, setActive] = useState(-1);
+  const query = text.trim();
+  const lower = query.toLowerCase();
+  const matches = suggestions.filter((role) => !lower || role.toLowerCase().includes(lower)).slice(0, 8);
+  const exact = matches.some((role) => role.toLowerCase() === lower);
+  const options = [...matches, ...(query && !exact ? [{ typed: query }] : [])];
+
+  function pick(option) {
+    onPick(typeof option === 'string' ? option : option.typed);
+    close();
+  }
+
+  function onKeyDown(event) {
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      setActive((index) => Math.min(options.length - 1, index + 1));
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      setActive((index) => Math.max(-1, index - 1));
+    } else if (event.key === 'Enter') {
+      event.preventDefault();
+      if (active >= 0 && options[active]) pick(options[active]);
+      else {
+        onPick(query);
+        close();
+      }
+    }
+  }
+
+  return (
+    <div className="field">
+      <label className="field-label" htmlFor="title-filter">Job title or field</label>
+      <input
+        id="title-filter"
+        className="input"
+        role="combobox"
+        aria-expanded={options.length > 0}
+        aria-controls="title-options"
+        aria-activedescendant={active >= 0 ? `title-option-${active}` : undefined}
+        aria-autocomplete="list"
+        placeholder="Type a title, e.g. QA"
+        autoComplete="off"
+        autoFocus
+        value={text}
+        onChange={(event) => {
+          setActive(-1);
+          onType(event.target.value);
+        }}
+        onKeyDown={onKeyDown}
+      />
+      {matches.length > 0 && <p className="suggest-label">From your searches</p>}
+      <ul className="menu-list" id="title-options" role="listbox" aria-label="Job title suggestions">
+        {options.map((option, index) => (
+          <li key={typeof option === 'string' ? option : `typed-${option.typed}`} role="presentation">
+            <button
+              id={`title-option-${index}`}
+              type="button"
+              role="option"
+              aria-selected={index === active}
+              tabIndex={-1}
+              className={`menu-item${index === active ? ' is-active' : ''}`}
+              onMouseEnter={() => setActive(index)}
+              onClick={() => pick(option)}
+            >
+              {typeof option === 'string' ? option : <>Use “{option.typed}” as typed</>}
+            </button>
+          </li>
+        ))}
+      </ul>
+      {text && (
+        <button className="link-button" type="button" onClick={() => { onPick(''); close(); }}>
+          Clear job title
+        </button>
+      )}
+    </div>
+  );
+}
+
+function FilterBar({ params, setParam, clearFilters, facets, onDeleteTag, titleSuggestions }) {
+  const [draft, changeText, setTextNow] = useDebouncedParams(params, setParam);
+  const locationParam = params.get('location') || '';
   const tags = listParam(params, 'tags');
+  const status = params.get('show_rejected') || '';
+  const minYears = params.get('min_years') || '';
+  const maxYears = params.get('max_years') || '';
+  const role = params.get('role') || '';
+  const minFit = params.get('min_fit') || '';
+  const hopper = params.get('job_hopper') || '';
+  const employment = params.get('employment') || '';
   const active = FILTER_KEYS.filter((key) => params.get(key)).length;
+
+  function setStatus(value) {
+    setParam('show_rejected', value);
+    // The rejected list reads best newest rejection first; leave that sort
+    // when going back to active people, where it means nothing.
+    if (value === 'only' && !params.get('sort')) setParam('sort', 'rejected');
+    if (value === '' && params.get('sort') === 'rejected') setParam('sort', '');
+  }
 
   function toggleInList(key, values, value) {
     const next = values.includes(value) ? values.filter((item) => item !== value) : [...values, value];
     setParam(key, next.join(','));
   }
 
+  const locationValue = locationLabels(locationParam);
+  const experienceValue = minYears && maxYears ? `${minYears}–${maxYears} yrs`
+    : minYears ? `${minYears}+ yrs` : maxYears ? `up to ${maxYears} yrs` : '';
+  const scoreValue = [role && roleLabel(role), minFit && `${minFit}+`].filter(Boolean).join(' · ');
+  const careerValue = [
+    hopper === 'hide' && 'No job hoppers',
+    hopper === 'only' && 'Job hoppers',
+    employment === 'employed' && 'Employed',
+    employment === 'not_employed' && 'Not employed',
+  ].filter(Boolean).join(' · ');
+  const tagValue = tags.map((id) => facets.tags.find((tag) => tag.id === id)?.name).filter(Boolean).join(', ');
+  const companyValue = draft.company && `${draft.company}${params.get('current_company_only') === '1' ? ' (current)' : ''}`;
+
   return (
-    <aside className={`bank-filters card${open ? ' is-open' : ''}`} aria-label="Filters">
-      <div className="bank-filters-head">
-        <h2><FilterIcon className="icon icon-sm" /> Filters</h2>
-        {active > 0 && (
-          <button className="link-button" type="button" onClick={clearAll}>Clear all</button>
-        )}
-      </div>
-
-      <label className="filter-search">
-        <SearchIcon className="icon icon-sm" />
-        <span className="visually-hidden">Search candidates</span>
-        <input
-          type="search"
-          placeholder="Name, skill, company…"
-          value={draft.q}
-          onChange={(event) => changeText('q', event.target.value)}
-        />
-      </label>
-
-      <fieldset className="filter-group">
-        <legend>Experience (years)</legend>
-        <div className="filter-range">
+    <div className="panel filter-bar" role="search" aria-label="Filter candidates">
+      <div className="filter-bar-top">
+        <label className="filter-search">
+          <SearchIcon className="icon icon-sm" />
+          <span className="visually-hidden">Search candidates</span>
           <input
-            type="number" inputMode="decimal" min="0" max="60" step="0.5" placeholder="Min"
-            aria-label="Minimum years" value={params.get('min_years') || ''}
-            onChange={(event) => setParam('min_years', event.target.value)}
+            className="input"
+            type="search"
+            placeholder="Search name, skill or company"
+            value={draft.q}
+            onChange={(event) => changeText('q', event.target.value)}
           />
-          <span aria-hidden="true">to</span>
-          <input
-            type="number" inputMode="decimal" min="0" max="60" step="0.5" placeholder="Max"
-            aria-label="Maximum years" value={params.get('max_years') || ''}
-            onChange={(event) => setParam('max_years', event.target.value)}
-          />
-        </div>
-      </fieldset>
-
-      <fieldset className="filter-group">
-        <legend>Location</legend>
-        <div className="filter-chips">
-          {LOCATIONS.map(([value, label]) => (
-            <label className="check-chip" key={value}>
-              <input
-                type="checkbox"
-                checked={locations.includes(value)}
-                onChange={() => toggleInList('location', locations, value)}
-              />
-              <span>{label}</span>
-            </label>
-          ))}
-        </div>
-      </fieldset>
-
-      <fieldset className="filter-group">
-        <legend>Company</legend>
-        <input
-          className="filter-input" placeholder="Infosys, TCS…" aria-label="Company"
-          value={draft.company} onChange={(event) => changeText('company', event.target.value)}
-        />
-        <label className="filter-check">
-          <input
-            type="checkbox"
-            checked={params.get('current_company_only') === '1'}
-            onChange={(event) => setParam('current_company_only', event.target.checked ? '1' : '')}
-          />
-          Current company only
         </label>
-      </fieldset>
-
-      <fieldset className="filter-group">
-        <legend>Job title or field</legend>
-        <input
-          className="filter-input" placeholder="Data, QA, AI/ML…" aria-label="Job title or field"
-          value={draft.title} onChange={(event) => changeText('title', event.target.value)}
-        />
-      </fieldset>
-
-      <fieldset className="filter-group">
-        <legend>Score</legend>
-        <select
-          className="filter-input" aria-label="Score for role"
-          value={params.get('role') || ''} onChange={(event) => setParam('role', event.target.value)}
-        >
-          <option value="">Best across roles</option>
-          {facets.roles.map((role) => (
-            <option key={role.role_query} value={role.role_query}>
-              {roleLabel(role.role_query)} ({role.count})
-            </option>
-          ))}
-        </select>
-        <select
-          className="filter-input" aria-label="Minimum role fit"
-          value={params.get('min_fit') || ''} onChange={(event) => setParam('min_fit', event.target.value)}
-        >
-          <option value="">Any role fit</option>
-          <option value="50">Role fit 50+</option>
-          <option value="60">Role fit 60+</option>
-          <option value="70">Role fit 70+</option>
-          <option value="80">Role fit 80+</option>
-        </select>
-      </fieldset>
-
-      <fieldset className="filter-group">
-        <legend>Career</legend>
-        <select
-          className="filter-input" aria-label="Job hoppers"
-          value={params.get('job_hopper') || ''} onChange={(event) => setParam('job_hopper', event.target.value)}
-        >
-          <option value="">Job hoppers: show</option>
-          <option value="hide">Job hoppers: hide</option>
-          <option value="only">Job hoppers only</option>
-        </select>
-        <select
-          className="filter-input" aria-label="Employment"
-          value={params.get('employment') || ''} onChange={(event) => setParam('employment', event.target.value)}
-        >
-          <option value="">Employed or not</option>
-          <option value="employed">Currently employed</option>
-          <option value="not_employed">Not currently employed</option>
-        </select>
-        <p className="filter-help">Job hopper: 3+ finished jobs averaging under 18 months. Promotions at one company and internships don&apos;t count.</p>
-      </fieldset>
-
-      <fieldset className="filter-group">
-        <legend>Tags</legend>
-        {facets.tags.length ? (
-          <ul className="filter-tags">
-            {facets.tags.map((tag) => (
-              <li key={tag.id}>
-                <label className="check-chip">
-                  <input
-                    type="checkbox"
-                    checked={tags.includes(tag.id)}
-                    onChange={() => toggleInList('tags', tags, tag.id)}
-                  />
-                  <span><TagIcon className="icon icon-xs" /> {tag.name} <small>{tag.count}</small></span>
-                </label>
-                <button
-                  className="icon-button" type="button" aria-label={`Delete tag ${tag.name}`}
-                  onClick={() => onDeleteTag(tag)}
-                >
-                  <XIcon className="icon icon-xs" />
-                </button>
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <p className="filter-help">Select candidates and use Add tag to group them, for example “December 2026”.</p>
-        )}
-      </fieldset>
-
-      <div className="filter-group filter-rejected">
-        <Toggle
-          checked={params.get('show_rejected') === '1'}
-          onChange={(checked) => setParam('show_rejected', checked ? '1' : '')}
-        >
-          Show rejected{facets.rejected_count ? ` (${facets.rejected_count})` : ''}
-        </Toggle>
+        <label className="sort-field">
+          <span>Sort</span>
+          <select
+            className="select"
+            value={params.get('sort') || 'fit'}
+            onChange={(event) => setParam('sort', event.target.value === 'fit' ? '' : event.target.value)}
+          >
+            <option value="fit">Highest role fit</option>
+            <option value="experience">Most experience</option>
+            <option value="recent">Recently found</option>
+            <option value="name">Name</option>
+            {status && <option value="rejected">Recently rejected</option>}
+          </select>
+        </label>
       </div>
-    </aside>
+
+      <div className="filter-row">
+        <FilterButton label="Job title" value={draft.title}>
+          {(close) => (
+            <TitleFilter
+              text={draft.title}
+              onType={(value) => changeText('title', value)}
+              onPick={(value) => setTextNow('title', value)}
+              suggestions={titleSuggestions}
+              close={close}
+            />
+          )}
+        </FilterButton>
+
+        <FilterButton label="Location" value={locationValue} isSet={Boolean(locationParam)}>
+          <RadioRows
+            name="bank-location"
+            value={locationParam === 'mangaluru' ? '' : locationParam}
+            onChange={(value) => setParam('location', value)}
+            options={LOCATION_CHOICES}
+          />
+        </FilterButton>
+
+        <FilterButton label="Experience" value={experienceValue}>
+          <p className="popover-title">Years of experience</p>
+          <div className="range-row">
+            <input
+              className="input input-number" type="number" inputMode="decimal" min="0" max="60" step="0.5"
+              placeholder="Min" aria-label="Minimum years" value={minYears} autoFocus
+              onChange={(event) => setParam('min_years', event.target.value)}
+            />
+            <span aria-hidden="true">to</span>
+            <input
+              className="input input-number" type="number" inputMode="decimal" min="0" max="60" step="0.5"
+              placeholder="Max" aria-label="Maximum years" value={maxYears}
+              onChange={(event) => setParam('max_years', event.target.value)}
+            />
+          </div>
+          <p className="popover-help">Leave either side empty for no limit.</p>
+        </FilterButton>
+
+        <FilterButton label="Role fit" value={scoreValue}>
+          <label className="field">
+            <span className="field-label">Scored for role</span>
+            <select className="select" value={role} onChange={(event) => setParam('role', event.target.value)}>
+              <option value="">Best across roles</option>
+              {facets.roles.map((item) => (
+                <option key={item.role_query} value={item.role_query}>
+                  {roleLabel(item.role_query)} ({item.count})
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="field">
+            <span className="field-label">Minimum role fit</span>
+            <select className="select" value={minFit} onChange={(event) => setParam('min_fit', event.target.value)}>
+              <option value="">Any</option>
+              {FIT_FLOORS.map((floor) => <option key={floor} value={floor}>{floor} or more</option>)}
+            </select>
+          </label>
+        </FilterButton>
+
+        <FilterButton
+          label="Status"
+          value={status ? STATUSES.find(([value]) => value === status)?.[1] : ''}
+        >
+          <RadioRows
+            name="bank-status"
+            value={status}
+            onChange={setStatus}
+            options={STATUSES.map(([value, label]) => [
+              value,
+              value === 'only' && facets.rejected_count ? `${label} (${facets.rejected_count})` : label,
+            ])}
+          />
+        </FilterButton>
+
+        <FilterButton label="Company" value={companyValue}>
+          <label className="field">
+            <span className="field-label">Company, current or past</span>
+            <input
+              className="input" placeholder="Infosys, TCS…" autoFocus
+              value={draft.company} onChange={(event) => changeText('company', event.target.value)}
+            />
+          </label>
+          <CheckRow
+            checked={params.get('current_company_only') === '1'}
+            onChange={(on) => setParam('current_company_only', on ? '1' : '')}
+          >
+            Current company only
+          </CheckRow>
+        </FilterButton>
+
+        <FilterButton label="Career" value={careerValue}>
+          <label className="field">
+            <span className="field-label">Job hoppers</span>
+            <select className="select" value={hopper} onChange={(event) => setParam('job_hopper', event.target.value)}>
+              <option value="">Show</option>
+              <option value="hide">Hide</option>
+              <option value="only">Only job hoppers</option>
+            </select>
+          </label>
+          <label className="field">
+            <span className="field-label">Employment</span>
+            <select className="select" value={employment} onChange={(event) => setParam('employment', event.target.value)}>
+              <option value="">Employed or not</option>
+              <option value="employed">Currently employed</option>
+              <option value="not_employed">Not currently employed</option>
+            </select>
+          </label>
+          <p className="popover-help">
+            Job hopper: 3 or more finished jobs averaging under 18 months. Promotions at one company and internships don&apos;t count.
+          </p>
+        </FilterButton>
+
+        <FilterButton label="Tags" value={tagValue} align="right">
+          <TagsFilter
+            facets={facets}
+            selected={tags}
+            onToggle={(id) => toggleInList('tags', tags, id)}
+            onDelete={onDeleteTag}
+          />
+        </FilterButton>
+
+        {active > 0 && (
+          <button className="link-button" type="button" onClick={clearFilters}>Clear filters</button>
+        )}
+      </div>
+    </div>
   );
 }
 
-function BankRow({ candidate, selected, onSelect, roleFilter }) {
-  const fit = candidate.fit;
-  const scoreLabel = roleFilter ? `${roleLabel(roleFilter)} fit` : 'best fit';
+/** The role a row's fit belongs to: the filtered role, else the person's best. */
+function fitRole(candidate, roleFilter) {
+  if (roleFilter) return roleFilter;
+  let best = null;
+  for (const score of candidate.scores || []) {
+    if (!best || score.ai_score > best.ai_score) best = score;
+  }
+  return best?.role_query || '';
+}
+
+function CandidateRow({ candidate, selected, onSelect, roleFilter }) {
+  const navigate = useNavigate();
+  const role = fitRole(candidate, roleFilter);
+  const href = `/candidates/${candidate.candidate_id}${role ? `?role=${encodeURIComponent(role)}` : ''}`;
+  const title = candidate.current_role || candidate.headline || 'Role not stated';
   return (
-    <li className={`bank-row${selected ? ' is-selected' : ''}${candidate.rejected ? ' is-rejected' : ''}`}>
-      <label className="bank-select">
-        <input type="checkbox" checked={selected} onChange={(event) => onSelect(event.target.checked)} />
-        <span className="visually-hidden">Select {candidate.name}</span>
-      </label>
-      <Link className="bank-link" to={`/candidates/${candidate.candidate_id}`}>
-        <Avatar name={candidate.name} initials={initials(candidate.name)} />
-        <div className="bank-main">
-          <div className="bank-title">
-            <h2>{candidate.name}</h2>
-            {candidate.rejected && <span className="flag flag-rejected">Rejected</span>}
-            {candidate.job_hopper && (
-              <span className="flag flag-warn">Job hopper · avg {candidate.avg_tenure_months} mo</span>
+    <tr
+      className={`is-clickable${selected ? ' is-selected' : ''}${candidate.rejected ? ' is-rejected' : ''}`}
+      onClick={(event) => {
+        if (shouldOpenRow(event)) navigate(href);
+      }}
+    >
+      <td className="col-check">
+        <input
+          type="checkbox"
+          checked={selected}
+          onChange={(event) => onSelect(event.target.checked)}
+          aria-label={`Select ${candidate.name}`}
+        />
+      </td>
+      <td className="cell-main">
+        <div className="cell-person">
+          <Avatar initials={initials(candidate.name)} />
+          <div className="person-text">
+            <Link className="person-name" to={href}>{candidate.name}</Link>
+            <span className="person-title">{title}</span>
+            <CandidateFlags candidate={candidate} />
+            {candidate.rejected && candidate.rejection_reason && (
+              <span className="person-title">Reason: {candidate.rejection_reason}</span>
             )}
-            {candidate.currently_employed === false && <span className="flag">Not employed</span>}
           </div>
-          <p className="bank-role">
-            <BriefcaseIcon className="icon icon-xs" />
-            {candidate.current_role || candidate.headline || 'Role not stated'}
-            {candidate.current_company && <span className="muted"> at {candidate.current_company}</span>}
-          </p>
-          <p className="bank-facts">
-            <span><MapPinIcon className="icon icon-xs" /> {candidate.work_location || 'Location not stated'}</span>
-            <span><BuildingIcon className="icon icon-xs" /> {formatYears(candidate.total_experience_years)}</span>
-            <span>Added {relativeTime(candidate.created_at)}</span>
-          </p>
-          {(candidate.scores.length > 0 || candidate.tags.length > 0) && (
-            <ul className="bank-chips">
-              {candidate.scores.slice(0, 4).map((score) => (
-                <li key={score.role_query} className={`score-chip score-${scoreTone(score.ai_score)}`}>
-                  {roleLabel(score.role_query)} <strong>{score.ai_score}</strong>
-                </li>
-              ))}
-              {candidate.tags.map((tag) => (
-                <li key={tag.id} className="tag-chip"><TagIcon className="icon icon-xs" /> {tag.name}</li>
-              ))}
-            </ul>
-          )}
-          {candidate.rejected && candidate.rejection_reason && (
-            <p className="bank-reason">Reason: {candidate.rejection_reason}</p>
-          )}
         </div>
-        <div className={`bank-score score-${scoreTone(fit)}`}>
-          <strong>{fit ?? '–'}</strong>
-          <span>{fit == null ? 'not scored' : scoreLabel}</span>
-        </div>
-      </Link>
-    </li>
+      </td>
+      <td data-label="Company">{candidate.current_company || <span className="muted">Not stated</span>}</td>
+      <td data-label="Experience" className="num nowrap">{formatYears(candidate.total_experience_years)}</td>
+      <td data-label="Location" title={candidate.work_location || undefined}>
+        {candidate.work_location ? candidate.work_location.split(',')[0] : <span className="muted">Not stated</span>}
+      </td>
+      <td
+        data-label="Found"
+        className="muted nowrap"
+        title={`Found ${new Date(candidate.created_at).toLocaleDateString()}${
+          candidate.last_seen_at ? ` · last seen in a search ${relativeTime(candidate.last_seen_at)}` : ''}`}
+      >
+        {relativeTime(candidate.created_at)}
+      </td>
+      <td data-label="Role fit" className="col-score">
+        {candidate.fit == null ? (
+          <span className="muted">Not scored</span>
+        ) : (
+          <ScoreBar score={candidate.fit} caption={roleLabel(role)} label={`Role fit ${candidate.fit} for ${roleLabel(role)}`} />
+        )}
+      </td>
+    </tr>
   );
 }
 
 export default function CandidateBank() {
   const [params, setParams] = useSearchParams();
+  const { refresh } = useWorkspace();
   const [data, setData] = useState(null);
   const [pages, setPages] = useState(1);
   const [error, setError] = useState('');
+  const [actionError, setActionError] = useState('');
   const [loading, setLoading] = useState(true);
   const [selected, setSelected] = useState(() => new Set());
-  const [panelOpen, setPanelOpen] = useState(false);
   const [notice, setNotice] = useState('');
   const queryKey = params.toString();
 
@@ -319,9 +564,7 @@ export default function CandidateBank() {
     try {
       const results = [];
       for (let page = 1; page <= pageCount; page += 1) {
-        const query = new URLSearchParams(queryKey);
-        query.set('page', String(page));
-        results.push(await apiRequest(`/api/candidates?${query.toString()}`));
+        results.push(await apiRequest(`/api/candidates?${apiQuery(queryKey, page)}`));
         if (results[results.length - 1].candidates.length < results[0].page_size) break;
       }
       setData({ ...results[0], candidates: results.flatMap((result) => result.candidates) });
@@ -339,6 +582,12 @@ export default function CandidateBank() {
     load(1);
   }, [load]);
 
+  useEffect(() => {
+    if (!notice) return undefined;
+    const timer = setTimeout(() => setNotice(''), 5000);
+    return () => clearTimeout(timer);
+  }, [notice]);
+
   const candidates = data?.candidates || [];
   const facets = data?.facets || { roles: [], tags: [], rejected_count: 0 };
   const selectedRows = useMemo(
@@ -346,12 +595,26 @@ export default function CandidateBank() {
     [candidates, selected],
   );
   const selectedIds = selectedRows.map((candidate) => candidate.candidate_id);
-  const anyRejected = selectedRows.some((candidate) => candidate.rejected);
-  const anyActive = selectedRows.some((candidate) => !candidate.rejected);
+  const activeSelected = selectedRows.filter((candidate) => !candidate.rejected);
+  const rejectedSelected = selectedRows.filter((candidate) => candidate.rejected);
   const tagFilter = listParam(params, 'tags');
   const singleTag = tagFilter.length === 1 ? facets.tags.find((tag) => tag.id === tagFilter[0]) : null;
   const allShownSelected = candidates.length > 0 && candidates.every((c) => selected.has(c.candidate_id));
   const activeFilters = FILTER_KEYS.filter((key) => params.get(key)).length;
+  const roleFilter = params.get('role');
+  const { searches } = useSearches();
+  const titleSuggestions = useMemo(() => {
+    const seen = new Map();
+    const names = [
+      ...(searches || []).map((search) => search.criteria.technical_role),
+      ...facets.roles.map((item) => roleLabel(item.role_query)),
+    ];
+    for (const name of names) {
+      const key = name.trim().toLowerCase();
+      if (key && !seen.has(key)) seen.set(key, name.trim());
+    }
+    return [...seen.values()];
+  }, [searches, facets.roles]);
 
   function select(id, on) {
     setSelected((current) => {
@@ -363,200 +626,196 @@ export default function CandidateBank() {
   }
 
   async function act(action, message) {
+    setActionError('');
     await action();
     setSelected(new Set());
     setNotice(message);
+    refresh();
     await load(pages);
   }
 
-  async function onDeleteTag(tag) {
-    const ok = window.confirm(
-      `Delete the tag “${tag.name}”? It is removed from ${plural(tag.count, 'candidate')}; the candidates stay.`,
-    );
-    if (!ok) return;
-    try {
-      await deleteTag(tag.id);
-      if (tagFilter.includes(tag.id)) setParam('tags', tagFilter.filter((id) => id !== tag.id).join(','));
-      else await load(pages);
-      setNotice(`Deleted the tag “${tag.name}”.`);
-    } catch (requestError) {
-      setError(requestError.message);
-    }
+  function actOrReport(action, message) {
+    act(action, message).catch((requestError) => setActionError(requestError.message));
   }
 
-  useEffect(() => {
-    if (!notice) return undefined;
-    const timer = setTimeout(() => setNotice(''), 4000);
-    return () => clearTimeout(timer);
-  }, [notice]);
+  async function onDeleteTag(tag) {
+    await deleteTag(tag.id);
+    if (tagFilter.includes(tag.id)) setParam('tags', tagFilter.filter((id) => id !== tag.id).join(','));
+    else await load(pages);
+    setNotice(`Deleted the tag “${tag.name}”.`);
+  }
 
-  const roleFilter = params.get('role');
+  const clearFilters = () => {
+    const sort = params.get('sort');
+    setParams(sort && sort !== 'rejected' ? { sort } : {}, { replace: true });
+  };
+
+  let body;
+  if (error && !data) {
+    body = <ErrorState message={`Could not load candidates. ${error}`} onRetry={() => load(pages)} />;
+  } else if (!data) {
+    body = <SkeletonRows rows={6} columns={5} />;
+  } else if (!candidates.length) {
+    body = (
+      <EmptyState
+        title={params.get('show_rejected') === 'only' && activeFilters === 1
+          ? 'Nobody has been rejected'
+          : activeFilters ? 'No candidates match these filters'
+            : data.pool_size ? 'Nobody in Mangaluru yet' : 'No candidates yet'}
+        action={activeFilters > 0 ? (
+          <button className="button button-secondary" type="button" onClick={clearFilters}>Clear filters</button>
+        ) : data.pool_size > 0 && (
+          <button className="button button-secondary" type="button" onClick={() => setParam('location', 'any')}>Show every location</button>
+        )}
+      >
+        {activeFilters ? 'Loosen a filter or clear them all.'
+          : data.pool_size ? 'The list opens on Mangaluru. Choose another location to see the rest.'
+            : 'Run a search and everyone it finds is listed here.'}
+      </EmptyState>
+    );
+  } else {
+    body = (
+      <>
+        <div className="table-wrap">
+          <table className="data-table stack-table" aria-busy={loading}>
+            <thead>
+              <tr>
+                <th scope="col" className="col-check">
+                  <input
+                    type="checkbox"
+                    checked={allShownSelected}
+                    onChange={(event) =>
+                      setSelected(event.target.checked ? new Set(candidates.map((c) => c.candidate_id)) : new Set())
+                    }
+                    aria-label="Select all shown candidates"
+                  />
+                </th>
+                <th scope="col">Candidate</th>
+                <th scope="col">Company</th>
+                <th scope="col">Experience</th>
+                <th scope="col">Location</th>
+                <th scope="col" title="When the person's profile was first fetched">Found</th>
+                <th scope="col" className="col-score" title="How well the person fits the role alone, from the AI assessment">
+                  Role fit
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {candidates.map((candidate) => (
+                <CandidateRow
+                  key={candidate.candidate_id}
+                  candidate={candidate}
+                  selected={selected.has(candidate.candidate_id)}
+                  onSelect={(on) => select(candidate.candidate_id, on)}
+                  roleFilter={roleFilter}
+                />
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <div className="table-foot">
+          <span>
+            Showing {candidates.length} of {data.total}
+          </span>
+          {data.total > candidates.length && (
+            <button
+              className="button button-secondary button-sm"
+              type="button"
+              disabled={loading}
+              onClick={() => {
+                const next = pages + 1;
+                setPages(next);
+                load(next);
+              }}
+            >
+              {loading ? 'Loading…' : `Load ${Math.min(data.page_size, data.total - candidates.length)} more`}
+            </button>
+          )}
+        </div>
+      </>
+    );
+  }
+
   return (
-    <section className="bank-page" aria-labelledby="bank-title">
-      <header className="bank-header">
+    <section aria-labelledby="bank-title">
+      <header className="page-header">
         <div>
-          <p className="eyebrow">Candidate Bank</p>
-          <h1 id="bank-title">Every candidate on file</h1>
-          <p className="bank-sub">
-            Everyone found by any search, in one place. Filtering is instant and uses no Apify or Gemini credit.
+          <h1 id="bank-title">Candidates</h1>
+          <p className="page-sub" aria-live="polite">
+            {data
+              ? `${plural(data.total, 'candidate')} shown, of ${data.pool_size} on file. Role fit is how well a person fits the role alone.`
+              : 'Everyone found by any search.'}
           </p>
         </div>
-        <button
-          className="button button-secondary bank-filter-toggle"
-          type="button"
-          aria-expanded={panelOpen}
-          onClick={() => setPanelOpen(!panelOpen)}
-        >
-          <FilterIcon className="icon icon-sm" /> Filters{activeFilters ? ` (${activeFilters})` : ''}
-        </button>
       </header>
 
-      <div className="bank-layout">
-        <FilterPanel
-          params={params}
-          setParam={setParam}
-          clearAll={() => setParams(params.get('sort') ? { sort: params.get('sort') } : {}, { replace: true })}
-          facets={facets}
-          onDeleteTag={onDeleteTag}
-          open={panelOpen}
-        />
+      <FilterBar
+        params={params}
+        setParam={setParam}
+        clearFilters={clearFilters}
+        facets={facets}
+        onDeleteTag={onDeleteTag}
+        titleSuggestions={titleSuggestions}
+      />
 
-        <div className="bank-results">
-          <div className="bank-toolbar">
-            <label className="bank-select-all">
-              <input
-                type="checkbox"
-                checked={allShownSelected}
-                disabled={!candidates.length}
-                onChange={(event) =>
-                  setSelected(event.target.checked ? new Set(candidates.map((c) => c.candidate_id)) : new Set())
-                }
-              />
-              <span className="visually-hidden">Select all shown</span>
-            </label>
-            <p className="bank-count" aria-live="polite">
-              {data ? (
-                <>
-                  <strong>{data.total}</strong> {data.total === 1 ? 'candidate' : 'candidates'}
-                  {activeFilters > 0 && <span className="muted"> of {data.pool_size} in the bank</span>}
-                </>
-              ) : 'Loading…'}
-            </p>
-            <label className="inline-field">
-              <span>Sort</span>
-              <select value={params.get('sort') || 'fit'} onChange={(event) => setParam('sort', event.target.value === 'fit' ? '' : event.target.value)}>
-                <option value="fit">Best fit</option>
-                <option value="experience">Experience</option>
-                <option value="recent">Recently added</option>
-                <option value="name">Name</option>
-              </select>
-            </label>
-          </div>
+      <div className="section-gap" />
 
-          {selectedIds.length > 0 && (
-            <div className="selection-bar" role="region" aria-label="Selected candidates">
-              <span className="selection-count">{`${selectedIds.length} selected`}</span>
-              <TagPicker
-                tags={facets.tags}
-                onApply={(tag) => act(
-                  () => applyTag(tag, selectedIds),
-                  `Tagged ${plural(selectedIds.length, 'candidate')} “${tag.name}”.`,
-                )}
-              />
-              {singleTag && (
-                <button
-                  className="button button-secondary button-sm"
-                  type="button"
-                  onClick={() => act(
-                    () => untag(singleTag.id, selectedIds),
-                    `Removed “${singleTag.name}” from ${plural(selectedIds.length, 'candidate')}.`,
-                  ).catch((requestError) => setError(requestError.message))}
-                >
-                  <XIcon className="icon icon-sm" /> Remove from “{singleTag.name}”
-                </button>
+      {selectedIds.length > 0 && (
+        <div className="selection-bar" role="region" aria-label="Selected candidates">
+          <span className="selection-count">{selectedIds.length} selected</span>
+          <TagPicker
+            tags={facets.tags}
+            onApply={(tag) => act(
+              () => applyTag(tag, selectedIds),
+              `Tagged ${plural(selectedIds.length, 'candidate')} “${tag.name}”.`,
+            )}
+          />
+          {singleTag && (
+            <button
+              className="button button-secondary button-sm"
+              type="button"
+              onClick={() => actOrReport(
+                () => untag(singleTag.id, selectedIds),
+                `Removed “${singleTag.name}” from ${plural(selectedIds.length, 'candidate')}.`,
               )}
-              {anyActive && (
-                <RejectButton
-                  count={selectedRows.filter((c) => !c.rejected).length}
-                  onReject={(reason) => act(
-                    () => rejectCandidates(selectedRows.filter((c) => !c.rejected).map((c) => c.candidate_id), reason),
-                    'Rejected. They stay in the database; turn on Show rejected to see them.',
-                  )}
-                />
-              )}
-              {anyRejected && (
-                <button
-                  className="button button-secondary button-sm"
-                  type="button"
-                  onClick={() => act(
-                    () => restoreCandidates(selectedRows.filter((c) => c.rejected).map((c) => c.candidate_id)),
-                    'Restored.',
-                  ).catch((requestError) => setError(requestError.message))}
-                >
-                  <UndoIcon className="icon icon-sm" /> Restore
-                </button>
-              )}
-              <button className="link-button" type="button" onClick={() => setSelected(new Set())}>Clear</button>
-            </div>
+            >
+              <XIcon className="icon icon-sm" /> Remove from “{singleTag.name}”
+            </button>
           )}
-
-          {notice && <p className="bank-notice" role="status">{notice}</p>}
-          {error && <p className="form-error" role="alert">{error}</p>}
-
-          {candidates.length > 0 ? (
-            <>
-              <ol className="bank-list" aria-busy={loading}>
-                {candidates.map((candidate) => (
-                  <BankRow
-                    key={candidate.candidate_id}
-                    candidate={candidate}
-                    selected={selected.has(candidate.candidate_id)}
-                    onSelect={(on) => select(candidate.candidate_id, on)}
-                    roleFilter={roleFilter}
-                  />
-                ))}
-              </ol>
-              {data.total > candidates.length && (
-                <button
-                  className="button button-secondary show-more"
-                  type="button"
-                  disabled={loading}
-                  onClick={() => {
-                    const next = pages + 1;
-                    setPages(next);
-                    load(next);
-                  }}
-                >
-                  {loading ? 'Loading…' : `Show ${Math.min(data.page_size, data.total - candidates.length)} more`}
-                </button>
+          {activeSelected.length > 0 && (
+            <RejectButton
+              count={activeSelected.length}
+              onReject={(reason) => act(
+                () => rejectCandidates(activeSelected.map((c) => c.candidate_id), reason),
+                `Rejected ${plural(activeSelected.length, 'candidate')}. Set Status to Rejected to see them.`,
               )}
-            </>
-          ) : loading ? (
-            <ol className="bank-list" aria-hidden="true">
-              {[0, 1, 2, 3].map((key) => <li key={key} className="skeleton bank-skeleton" />)}
-            </ol>
-          ) : (
-            <div className="empty-state">
-              <span className="empty-icon" aria-hidden="true"><UsersIcon /></span>
-              <h2>{activeFilters ? 'No candidates match these filters' : 'No candidates yet'}</h2>
-              <p>
-                {activeFilters
-                  ? 'Loosen a filter or clear them all.'
-                  : 'Run a search from the dashboard; everyone it finds lands here.'}
-              </p>
-              {activeFilters > 0 && (
-                <button
-                  className="button button-secondary"
-                  type="button"
-                  onClick={() => setParams({}, { replace: true })}
-                >
-                  Clear all filters
-                </button>
-              )}
-            </div>
+            />
           )}
+          {rejectedSelected.length > 0 && (
+            <button
+              className="button button-secondary button-sm"
+              type="button"
+              onClick={() => actOrReport(
+                () => restoreCandidates(rejectedSelected.map((c) => c.candidate_id)),
+                `Restored ${plural(rejectedSelected.length, 'candidate')}.`,
+              )}
+            >
+              <UndoIcon className="icon icon-sm" /> Restore
+            </button>
+          )}
+          <button className="link-button" type="button" onClick={() => setSelected(new Set())}>Clear selection</button>
         </div>
-      </div>
+      )}
+
+      {notice && (
+        <div className="notice notice-success" role="status">
+          <CheckIcon className="icon" /> <p>{notice}</p>
+        </div>
+      )}
+      {actionError && <ErrorState message={actionError} />}
+      {error && data && <ErrorState message={`Could not refresh the list. ${error}`} onRetry={() => load(pages)} />}
+
+      <div className="panel">{body}</div>
     </section>
   );
 }

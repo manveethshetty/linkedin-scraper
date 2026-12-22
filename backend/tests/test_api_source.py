@@ -9,7 +9,6 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app import create_app
 from app.services import api_source, candidate_source, data_providers, runs, scraper_status
 from app.services.search import normalize_candidate, profile_url_hash
 
@@ -82,19 +81,20 @@ class ApiSourceTests(unittest.TestCase):
             patch.object(scraper_status, "OUTPUT_DIR", self.output),
             patch.dict(os.environ, {
                 "APIFY_API_TOKEN": "apify-secret", "RAPIDAPI_KEY": "rapid-secret",
-                "CANDIDATE_FALLBACK_SOURCE": "", "MAX_PROFILES_PER_RUN": "",
-                "MAX_SEARCH_PAGES_PER_RUN": "",
+                "CANDIDATE_FALLBACK_SOURCE": "",
             }),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.messages = []
 
-    def search(self, fake, known=(KNOWN,), blocked=(BLOCKED,), source="apify"):
+    def search(self, fake, known=(KNOWN,), blocked=(BLOCKED,), source="apify",
+               profiles_to_fetch=50):
         with patch.object(data_providers, "request_json", fake):
             return api_source.search_api_candidates(
                 source, CRITERIA, list(known), [profile_url_hash(url) for url in blocked],
                 on_progress=lambda message=None, **details: self.messages.append(message),
+                profiles_to_fetch=profiles_to_fetch,
             )
 
     def state(self, name):
@@ -141,9 +141,55 @@ class ApiSourceTests(unittest.TestCase):
         self.assertIn("no profiles", str(raised.exception))
         self.assertFalse((self.output / api_source.PROGRESS_FILE).exists())
 
+    def test_free_plan_notice_instead_of_profiles_fails_and_keeps_the_page(self):
+        # Seen live: asked for 40 profiles, the free plan "succeeded" with a
+        # single error item that names none of them. It must not pass as
+        # "0 fetched" and move the bookmark past people never stored.
+        notice = {"error": "Free users are limited to 10 items per run. "
+                           "Please upgrade to a paid plan to scrape more items."}
+        fake = FakeApify(
+            searches=[[short("new-person"), short("other-person")]],
+            profiles=[[notice]],
+        )
+        with self.assertRaises(data_providers.ProviderError) as raised:
+            self.search(fake, known=(), blocked=())
+        self.assertIn("enter 10 or fewer", str(raised.exception))
+        self.assertIn("Free users are limited to 10 items per run", str(raised.exception))
+        self.assertFalse((self.output / api_source.PROGRESS_FILE).exists())
+
     def test_free_plan_limit_message_says_what_to_change(self):
         message = api_source.apify_empty_run_message("free user item limit exceeded", 20)
-        self.assertIn("MAX_PROFILES_PER_RUN=10", message)
+        self.assertIn("enter 10 or fewer", message)
+
+    def test_ticked_titles_are_one_combined_search_with_their_own_bookmark(self):
+        criteria = {**CRITERIA, "search_titles": ["AI Engineer", "Gen AI Engineer", "LLM Engineer"]}
+        fake = FakeApify(
+            searches=[[short(f"p{i}", total_pages=3) for i in range(25)]],
+            profiles=[[full("p0")]],
+        )
+        with patch.object(data_providers, "request_json", fake):
+            api_source.search_api_candidates(
+                "apify", criteria, [], [], on_progress=lambda *a, **k: None,
+                profiles_to_fetch=1,
+            )
+        self.assertEqual(fake.runs[0][1]["currentJobTitles"],
+                         ["AI Engineer", "Gen AI Engineer", "LLM Engineer"])
+        state = self.state(api_source.PROGRESS_FILE)
+        key = "apify|" + api_source.title_set_query(
+            "ai engineer", criteria["search_titles"]) + "|Mangaluru"
+        self.assertIn(key, state)
+        self.assertNotIn("apify|ai engineer|Mangaluru", state)
+
+    def test_title_set_bookmark_names(self):
+        plain = api_source.title_set_query("ai engineer", ["AI Engineer"])
+        self.assertEqual(plain, "ai engineer")  # bookmarks from before titles still apply
+        self.assertEqual(api_source.title_set_query("ai engineer", None), "ai engineer")
+        a = api_source.title_set_query("ai engineer", ["AI Engineer", "LLM Engineer", "Gen AI Engineer"])
+        b = api_source.title_set_query("ai engineer", ["AI Engineer", "gen ai  engineer", "LLM Engineer"])
+        c = api_source.title_set_query("ai engineer", ["AI Engineer", "LLM Engineer"])
+        self.assertEqual(a, b)  # order and spelling of the same titles do not matter
+        self.assertNotEqual(a, c)
+        self.assertTrue(a.startswith("ai engineer+"))
 
     def test_member_id_urls_keep_their_case_and_results_are_matched_back(self):
         # Short-mode search names people by case-sensitive member id; the
@@ -171,7 +217,7 @@ class ApiSourceTests(unittest.TestCase):
         with patch.object(data_providers, "request_json", fake):
             result = api_source.search_api_candidates(
                 "apify", CRITERIA, [member_id_url(stored)],
-                [profile_url_hash(member_id_url(blocked))],
+                [profile_url_hash(member_id_url(blocked))], profiles_to_fetch=10,
             )
         self.assertEqual(fake.profile_urls_requested(), [])
         self.assertEqual(result["known_profile_urls"], [member_id_url(stored)])
@@ -198,10 +244,10 @@ class ApiSourceTests(unittest.TestCase):
             self.assertEqual(call["headers"]["Authorization"], "Bearer apify-secret")
 
     def test_pages_deeper_and_resumes_next_run(self):
-        os.environ["MAX_SEARCH_PAGES_PER_RUN"] = "2"
+        # 25 profiles asked for: one full page plus one spare page per run.
         full_known_page = [short("known-person", total_pages=5)] * 25
         fake = FakeApify(searches=[full_known_page, full_known_page])
-        result = self.search(fake)
+        result = self.search(fake, profiles_to_fetch=25)
         self.assertEqual(fake.pages_read(), [1, 2])
         self.assertEqual(result["candidates"], [])
         self.assertEqual(self.state(api_source.PROGRESS_FILE)["apify|ai engineer|Mangaluru"], 3)
@@ -210,25 +256,47 @@ class ApiSourceTests(unittest.TestCase):
         self.search(fake)
         self.assertEqual(fake.pages_read(), [3])
 
-    def test_per_run_limit_and_rereads_a_page_with_people_left(self):
-        os.environ["MAX_PROFILES_PER_RUN"] = "2"
+    def test_profiles_to_fetch_limits_the_run_and_rereads_a_page_with_people_left(self):
         page = [short(f"p{n}", total_pages=5) for n in range(25)]
         fake = FakeApify(searches=[page], profiles=[[full("p0"), full("p1")]])
-        result = self.search(fake)
+        result = self.search(fake, profiles_to_fetch=2)
         self.assertEqual(len(fake.profile_urls_requested()[0]), 2)
         self.assertEqual(len(result["candidates"]), 2)
         # 23 new people are still on page 1, so the next run reads it again.
         self.assertEqual(self.state(api_source.PROGRESS_FILE)["apify|ai engineer|Mangaluru"], 1)
 
-    def test_daily_limit_stops_before_any_call(self):
+    def test_no_daily_cap(self):
         (self.output / api_source.USAGE_FILE).write_text(
-            json.dumps({"date": date.today().isoformat(), "profiles": 50}), encoding="utf-8"
+            json.dumps({"date": date.today().isoformat(), "profiles": 900}), encoding="utf-8"
         )
-        fake = FakeApify()
-        result = self.search(fake)
-        self.assertEqual(fake.calls, [])
-        self.assertEqual(result, {"candidates": [], "known_profile_urls": []})
-        self.assertIn("Daily profile limit", self.messages[-1])
+        fake = FakeApify(searches=[[short("new-person")]], profiles=[[full("new-person")]])
+        result = self.search(fake, known=(), blocked=())
+        self.assertEqual(len(result["candidates"]), 1)
+        self.assertEqual(api_source.profiles_used_today(), 901)
+
+    def test_a_run_needs_a_number_of_profiles(self):
+        for missing in (None, 0, -3, True, "20"):
+            fake = FakeApify()
+            with self.assertRaises(data_providers.ProviderError) as raised:
+                self.search(fake, profiles_to_fetch=missing)
+            self.assertIn("how many profiles", str(raised.exception))
+            self.assertEqual(fake.calls, [])
+
+    def test_pages_and_charge_limit_scale_with_the_number(self):
+        self.assertEqual(api_source.pages_per_city(1, 25), 2)
+        self.assertEqual(api_source.pages_per_city(100, 25), 5)
+        self.assertEqual(api_source.pages_per_city(5000, 25), api_source.MAX_RESULT_PAGES)
+        self.assertEqual(api_source.profile_charge_limit(300), 1.44)
+        # Small fetches keep the APIFY_MAX_CHARGE_USD floor ($1); large ones go above it.
+        fake = FakeApify(searches=[[short("a")]], profiles=[[full("a")]])
+        self.search(fake, known=(), blocked=())
+        charges = [call["params"]["maxTotalChargeUsd"] for call in fake.calls
+                   if call["method"] == "POST" and "/acts/" in call["url"]]
+        self.assertEqual(charges, [1.0, 1.0])
+        with patch.object(data_providers, "request_json", fake):
+            api_source.ApifyClient().run(api_source.PROFILE_ACTOR, {"urls": []},
+                                         max_charge_usd=api_source.profile_charge_limit(400))
+        self.assertEqual(fake.calls[-2]["params"]["maxTotalChargeUsd"], 1.92)
 
     def test_yesterdays_usage_does_not_count(self):
         (self.output / api_source.USAGE_FILE).write_text(
@@ -324,23 +392,20 @@ class ApiSourceTests(unittest.TestCase):
 
 
 class SourceSelectionTests(unittest.TestCase):
-    def test_default_source_is_apify_and_never_the_scraper(self):
-        with patch.dict(os.environ, {"CANDIDATE_SOURCE": ""}), patch.object(
-            candidate_source, "search_linkedin_candidates"
-        ) as scraper, patch(
+    def test_default_source_is_apify_and_gets_the_number(self):
+        with patch.dict(os.environ, {"CANDIDATE_SOURCE": ""}), patch(
             "app.services.api_source.search_api_candidates",
             return_value={"candidates": [], "known_profile_urls": []},
         ) as api:
-            candidate_source.search_candidates(CRITERIA, [], [])
-        scraper.assert_not_called()
+            candidate_source.search_candidates(CRITERIA, [], [], profiles_to_fetch=120)
         self.assertEqual(api.call_args.args[0], "apify")
+        self.assertEqual(api.call_args.kwargs["profiles_to_fetch"], 120)
 
-    def test_scraper_runs_only_when_chosen(self):
-        with patch.dict(os.environ, {"CANDIDATE_SOURCE": "linkedin_scraper"}), patch.object(
-            candidate_source, "search_linkedin_candidates", return_value={"candidates": []}
-        ) as scraper:
-            candidate_source.search_candidates(CRITERIA, [], [])
-        scraper.assert_called_once()
+    def test_the_removed_playwright_scraper_is_a_configuration_error(self):
+        with patch.dict(os.environ, {"CANDIDATE_SOURCE": "linkedin_scraper"}):
+            with self.assertRaises(candidate_source.CandidateSourceError) as raised:
+                candidate_source.search_candidates(CRITERIA, [], [], profiles_to_fetch=5)
+        self.assertIn("apify", str(raised.exception))
 
     def test_unknown_source_is_an_error(self):
         with patch.dict(os.environ, {"CANDIDATE_SOURCE": "magic"}):
@@ -356,24 +421,9 @@ class SourceSelectionTests(unittest.TestCase):
                 candidate_source.search_candidates(CRITERIA, [], [])
         self.assertIn("invalid token", str(raised.exception))
 
-    def test_api_source_ignores_old_verification_stops(self):
-        app = create_app({"TESTING": True, "SQLALCHEMY_DATABASE_URI": "sqlite://",
-                          "SEARCH_RUNS_INLINE": True})
-        from app.extensions import db
-        from app.models import Search, SearchRun
-
-        with app.app_context():
-            search = Search(criteria_hash="x", technical_role="AI Engineer",
-                            minimum_experience=0, work_location="Mangaluru")
-            db.session.add(search)
-            db.session.commit()
-            db.session.add(SearchRun(search_id=search.id, status="verification_required"))
-            db.session.commit()
-            with patch.dict(os.environ, {"CANDIDATE_SOURCE": "apify"}):
-                self.assertFalse(runs.verification_pending())
-                self.assertEqual(runs._starting_message(), "Starting the candidate search (Apify)")
-            with patch.dict(os.environ, {"CANDIDATE_SOURCE": "linkedin_scraper"}):
-                self.assertTrue(runs.verification_pending())
+    def test_starting_message_names_the_source(self):
+        with patch.dict(os.environ, {"CANDIDATE_SOURCE": "apify"}):
+            self.assertEqual(runs._starting_message(), "Starting the candidate search (Apify)")
 
     def test_status_reports_api_usage(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { scoreTone } from './format.js';
 
-/* ---------- Icons (Lucide-style strokes, decorative unless labelled) ---------- */
+/* ---------- Icons (line icons, decorative unless labelled) ---------- */
 
 function Icon({ children, className = 'icon', size }) {
   return (
@@ -12,7 +12,7 @@ function Icon({ children, className = 'icon', size }) {
       height={size}
       fill="none"
       stroke="currentColor"
-      strokeWidth="1.9"
+      strokeWidth="1.8"
       strokeLinecap="round"
       strokeLinejoin="round"
       aria-hidden="true"
@@ -24,66 +24,39 @@ function Icon({ children, className = 'icon', size }) {
 
 export const SearchIcon = (p) => <Icon {...p}><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></Icon>;
 export const ArrowLeftIcon = (p) => <Icon {...p}><path d="M19 12H5m6-6-6 6 6 6" /></Icon>;
-export const ArrowRightIcon = (p) => <Icon {...p}><path d="M5 12h14m-6-6 6 6-6 6" /></Icon>;
 export const RefreshIcon = (p) => <Icon {...p}><path d="M20 11a8 8 0 0 0-14.9-3.5M4 4v4h4M4 13a8 8 0 0 0 14.9 3.5M20 20v-4h-4" /></Icon>;
-export const ExternalIcon = (p) => <Icon {...p}><path d="M14 4h6v6M20 4l-9 9M10 6H5v13h13v-5" /></Icon>;
-export const MapPinIcon = (p) => <Icon {...p}><path d="M12 21s-7-6.2-7-11.5a7 7 0 0 1 14 0C19 14.8 12 21 12 21Z" /><circle cx="12" cy="9.5" r="2.5" /></Icon>;
-export const BriefcaseIcon = (p) => <Icon {...p}><rect x="3" y="7" width="18" height="13" rx="2" /><path d="M8 7V5a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M3 13h18" /></Icon>;
-export const BuildingIcon = (p) => <Icon {...p}><path d="M4 21V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v16M16 9h2a2 2 0 0 1 2 2v10M8 7h4M8 11h4M8 15h4M3 21h18" /></Icon>;
-export const SparklesIcon = (p) => <Icon {...p}><path d="M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8L12 3ZM19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8L19 15ZM5 16l.6 1.4L7 18l-1.4.6L5 20l-.6-1.4L3 18l1.4-.6L5 16Z" /></Icon>;
-export const RadarIcon = (p) => <Icon {...p}><path d="M19.07 4.93A10 10 0 1 0 22 12" /><path d="M16.24 7.76A6 6 0 1 0 18 12" /><circle cx="12" cy="12" r="2" /><path d="m13.4 10.6 5.6-5.6" /></Icon>;
 export const UsersIcon = (p) => <Icon {...p}><circle cx="9" cy="8" r="3.5" /><path d="M2.5 20a6.5 6.5 0 0 1 13 0M16 4.6a3.5 3.5 0 0 1 0 6.8M18.5 14.2A6.5 6.5 0 0 1 21.5 20" /></Icon>;
-export const UserPlusIcon = (p) => <Icon {...p}><circle cx="9" cy="8" r="3.5" /><path d="M2.5 20a6.5 6.5 0 0 1 13 0M19 8v6M16 11h6" /></Icon>;
+export const HistoryIcon = (p) => <Icon {...p}><path d="M3 12a9 9 0 1 0 3-6.7L3 8" /><path d="M3 3v5h5M12 7v5l3 2" /></Icon>;
 export const CheckIcon = (p) => <Icon {...p}><path d="m5 12.5 4.5 4.5L19 7.5" /></Icon>;
-export const CheckCircleIcon = (p) => <Icon {...p}><circle cx="12" cy="12" r="9" /><path d="m8 12.3 2.7 2.7L16 9.6" /></Icon>;
 export const AlertIcon = (p) => <Icon {...p}><path d="M12 3 2.5 20h19L12 3Z" /><path d="M12 10v4M12 17.2v.1" /></Icon>;
-export const ClockIcon = (p) => <Icon {...p}><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></Icon>;
-export const LayersIcon = (p) => <Icon {...p}><path d="m12 3 9 5-9 5-9-5 9-5Z" /><path d="m3 13 9 5 9-5" /></Icon>;
-export const TargetIcon = (p) => <Icon {...p}><circle cx="12" cy="12" r="9" /><circle cx="12" cy="12" r="5" /><circle cx="12" cy="12" r="1" /></Icon>;
-export const MinusIcon = (p) => <Icon {...p}><path d="M5 12h14" /></Icon>;
-export const PlusIcon = (p) => <Icon {...p}><path d="M12 5v14M5 12h14" /></Icon>;
-export const ShieldIcon = (p) => <Icon {...p}><path d="M12 3 4.5 6v5.5c0 4.6 3.2 8.4 7.5 9.5 4.3-1.1 7.5-4.9 7.5-9.5V6L12 3Z" /><path d="m9 12 2.2 2.2L15.5 10" /></Icon>;
 export const TagIcon = (p) => <Icon {...p}><path d="M3 12V4a1 1 0 0 1 1-1h8l9 9-9 9-9-9Z" /><circle cx="7.5" cy="7.5" r="1.5" /></Icon>;
 export const BanIcon = (p) => <Icon {...p}><circle cx="12" cy="12" r="9" /><path d="m5.6 5.6 12.8 12.8" /></Icon>;
 export const UndoIcon = (p) => <Icon {...p}><path d="M9 14 4 9l5-5" /><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" /></Icon>;
 export const XIcon = (p) => <Icon {...p}><path d="M18 6 6 18M6 6l12 12" /></Icon>;
-export const FilterIcon = (p) => <Icon {...p}><path d="M4 5h16l-6 7.5V19l-4 2v-8.5L4 5Z" /></Icon>;
-export const LinkedinIcon = (p) => <Icon {...p}><rect x="3" y="3" width="18" height="18" rx="3" /><path d="M8 10.5V17M8 7.2v.1M12 17v-3.8a2.2 2.2 0 0 1 4.4 0V17M12 10.5V17" /></Icon>;
+export const PlusIcon = (p) => <Icon {...p}><path d="M12 5v14M5 12h14" /></Icon>;
+export const ChevronDownIcon = (p) => <Icon {...p}><path d="m6 9 6 6 6-6" /></Icon>;
+export const ExternalIcon = (p) => <Icon {...p}><path d="M14 4h6v6M20 4l-9 9M10 6H5v13h13v-5" /></Icon>;
+export const BriefcaseIcon = (p) => <Icon {...p}><rect x="3" y="7" width="18" height="13" rx="2" /><path d="M9 7V5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2M3 13h18" /></Icon>;
+export const TrashIcon = (p) => <Icon {...p}><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3" /></Icon>;
 
-export function BrandMark() {
-  return (
-    <svg className="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
-      <defs>
-        <linearGradient id="brand-gradient" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0" stopColor="#4f46e5" />
-          <stop offset=".6" stopColor="#7c3aed" />
-          <stop offset="1" stopColor="#0891b2" />
-        </linearGradient>
-      </defs>
-      <rect width="32" height="32" rx="9" fill="url(#brand-gradient)" />
-      <circle cx="14.5" cy="14.5" r="6" fill="none" stroke="#fff" strokeWidth="2.4" />
-      <path d="m19 19 5 5" stroke="#fff" strokeWidth="2.6" strokeLinecap="round" />
-      <circle cx="14.5" cy="14.5" r="1.9" fill="#fff" />
-    </svg>
-  );
-}
-
-/* ---------- Status ---------- */
+/* ---------- Run status ---------- */
 
 const STATUS_LABELS = {
   queued: 'Queued',
   running: 'Running',
   completed: 'Completed',
   failed: 'Failed',
-  verification_required: 'Verification needed',
+  verification_required: 'Stopped',
 };
 
+/** Coloured badge for a search run: Completed, Failed, Running, Queued. */
 export function StatusBadge({ status }) {
   if (!status) return <span className="badge badge-none">Not run</span>;
   return (
     <span className={`badge badge-${status}`}>
-      {(status === 'running' || status === 'queued') && <span className="pulse" aria-hidden="true" />}
+      {(status === 'running' || status === 'queued') && <span className="badge-dot" aria-hidden="true" />}
       {status === 'completed' && <CheckIcon className="icon icon-xs" />}
+      {status === 'failed' && <XIcon className="icon icon-xs" />}
       {STATUS_LABELS[status] || status}
     </span>
   );
@@ -91,36 +64,33 @@ export function StatusBadge({ status }) {
 
 /* ---------- Scores ---------- */
 
-/** Circular score: the arc fills to the score, coloured by its band. */
-export function ScoreRing({ score, size = 64, stroke = 6, label, caption }) {
-  const radius = (size - stroke) / 2;
-  const circumference = 2 * Math.PI * radius;
+const RECOMMENDATIONS = [
+  [80, 'Highly recommended'],
+  [60, 'Recommended'],
+  [40, 'Consider'],
+  [0, 'Low match'],
+];
+
+export function recommendationText(score) {
+  if (score == null) return '';
+  return RECOMMENDATIONS.find(([floor]) => score >= floor)[1];
+}
+
+/** A number with a thin bar under or beside it; colour follows the score band. */
+export function ScoreBar({ score, label, caption, size = 'md' }) {
   const value = Math.max(0, Math.min(100, score ?? 0));
   return (
-    <div className={`score-ring score-${scoreTone(score)}`} style={{ '--ring-size': `${size}px` }}>
-      <svg viewBox={`0 0 ${size} ${size}`} width={size} height={size} aria-hidden="true">
-        <circle className="score-ring-track" cx={size / 2} cy={size / 2} r={radius} strokeWidth={stroke} />
-        <circle
-          className="score-ring-arc"
-          cx={size / 2}
-          cy={size / 2}
-          r={radius}
-          strokeWidth={stroke}
-          strokeDasharray={circumference}
-          strokeDashoffset={circumference * (1 - value / 100)}
-        />
-      </svg>
-      <span className="score-ring-value">
+    <div className={`score-bar score-bar-${size} tone-${scoreTone(score)}`}>
+      <div className="score-bar-head">
         <strong>{score ?? '–'}</strong>
-        {caption && <small>{caption}</small>}
+        {caption && <span className="score-bar-caption">{caption}</span>}
+      </div>
+      <span className="score-bar-track" aria-hidden="true">
+        <span className="score-bar-fill" style={{ width: `${value}%` }} />
       </span>
       {label && <span className="visually-hidden">{label}</span>}
     </div>
   );
-}
-
-export function RecommendationTag({ score, children }) {
-  return <span className={`rec-tag score-${scoreTone(score)}`}>{children}</span>;
 }
 
 const PARTS = [
@@ -129,7 +99,7 @@ const PARTS = [
   ['location_match', 'Location', '15%'],
 ];
 
-/** "3.2 of 4 yrs" under the experience bar when someone is below the minimum. */
+/** "3.2 of 4 yrs" under the experience row when someone is below the minimum. */
 function experienceNote(candidate) {
   const minimum = candidate.minimum_experience;
   if (minimum == null || minimum <= 0 || candidate.experience_match >= 100) return '';
@@ -138,24 +108,23 @@ function experienceNote(candidate) {
   return `${Math.round(years * 10) / 10} of ${minimum} yrs`;
 }
 
-/** Role / experience / location bars; the weights match the backend formula. */
-export function ScoreBreakdown({ candidate, compact = false }) {
+/** Role / experience / location rows; the weights match the backend formula. */
+export function ScoreBreakdown({ candidate }) {
   return (
-    <dl className={`breakdown${compact ? ' breakdown-compact' : ''}`}>
+    <dl className="breakdown">
       {PARTS.map(([key, label, weight]) => {
         const value = candidate[key];
         const note = key === 'experience_match' ? experienceNote(candidate) : '';
         return (
           <div className="breakdown-row" key={key}>
             <dt>
-              {label}
-              {!compact && <small>weight {weight}</small>}
+              {label} <span className="muted">· {weight}</span>
             </dt>
-            <dd>
-              <span className="bar" aria-hidden="true">
-                <span className={`bar-fill score-${scoreTone(value)}`} style={{ '--fill': `${value ?? 0}%` }} />
+            <dd className={`tone-${scoreTone(value)}`}>
+              <span className="score-bar-track" aria-hidden="true">
+                <span className="score-bar-fill" style={{ width: `${value ?? 0}%` }} />
               </span>
-              <span className="bar-value">{value ?? '–'}</span>
+              <span className="breakdown-value">{value ?? '–'}</span>
             </dd>
             {note && <dd className="breakdown-note">{note}</dd>}
           </div>
@@ -179,19 +148,70 @@ export function SkillChips({ skills, limit }) {
 
 /* ---------- People ---------- */
 
-const AVATAR_TONES = 6;
-
-function nameHash(name) {
-  let hash = 0;
-  for (const char of name || '?') hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
-  return hash;
+export function Avatar({ initials, size = 'md' }) {
+  return <span className={`avatar avatar-${size}`} aria-hidden="true">{initials}</span>;
 }
 
-export function Avatar({ name, initials, size = 'md' }) {
+/** Small status flags shown under a candidate's name. */
+export function CandidateFlags({ candidate }) {
+  const flags = [];
+  if (candidate.rejected) flags.push(['flag-danger', 'Rejected']);
+  if (candidate.job_hopper) {
+    flags.push(['flag-warn', `Job hopper · avg ${candidate.avg_tenure_months} mo`]);
+  }
+  if (candidate.currently_employed === false) flags.push(['', 'Not employed']);
+  const tags = candidate.tags || [];
+  if (!flags.length && !tags.length) return null;
   return (
-    <span className={`avatar avatar-${size} avatar-tone-${nameHash(name) % AVATAR_TONES}`} aria-hidden="true">
-      {initials}
-    </span>
+    <ul className="flags">
+      {flags.map(([tone, text]) => <li key={text} className={`flag ${tone}`}>{text}</li>)}
+      {tags.map((tag) => (
+        <li key={tag.id} className="flag flag-tag"><TagIcon className="icon icon-xs" /> {tag.name}</li>
+      ))}
+    </ul>
+  );
+}
+
+/* ---------- States ---------- */
+
+export function ErrorState({ message, onRetry }) {
+  return (
+    <div className="state state-error" role="alert">
+      <AlertIcon className="icon state-icon" />
+      <div>
+        <p className="state-title">Something went wrong</p>
+        <p>{message}</p>
+      </div>
+      {onRetry && (
+        <button className="button button-secondary" type="button" onClick={onRetry}>
+          Try again
+        </button>
+      )}
+    </div>
+  );
+}
+
+export function EmptyState({ title, children, action }) {
+  return (
+    <div className="state state-empty">
+      <p className="state-title">{title}</p>
+      {children && <p>{children}</p>}
+      {action}
+    </div>
+  );
+}
+
+export function SkeletonRows({ rows = 5, columns = 5 }) {
+  return (
+    <div className="skeleton-rows" aria-hidden="true">
+      {Array.from({ length: rows }, (_, row) => (
+        <div className="skeleton-row" key={row}>
+          {Array.from({ length: columns }, (_, column) => (
+            <span key={column} className="skeleton" style={{ width: column === 0 ? '34%' : `${12 + ((row + column) % 3) * 4}%` }} />
+          ))}
+        </div>
+      ))}
+    </div>
   );
 }
 
@@ -220,17 +240,33 @@ export function Toggle({ checked, onChange, children }) {
   );
 }
 
+// When an outside click closes a popover, that same click must not also
+// open the table row under it.
+let lastOutsideDismiss = 0;
+
+/** Whether a click on a table row should open it. */
+export function shouldOpenRow(event) {
+  if (Date.now() - lastOutsideDismiss < 500) return false;
+  return !event.target.closest('a, button, input, select, label, .popover');
+}
+
 /** Open/close state for a small popover: closes on Escape or a click outside. */
-function usePopover() {
+export function usePopover() {
   const [open, setOpen] = useState(false);
   const ref = useRef(null);
   useEffect(() => {
     if (!open) return undefined;
     function onPointer(event) {
-      if (ref.current && !ref.current.contains(event.target)) setOpen(false);
+      if (ref.current && !ref.current.contains(event.target)) {
+        lastOutsideDismiss = Date.now();
+        setOpen(false);
+      }
     }
     function onKey(event) {
-      if (event.key === 'Escape') setOpen(false);
+      if (event.key === 'Escape') {
+        setOpen(false);
+        ref.current?.querySelector('button')?.focus();
+      }
     }
     document.addEventListener('mousedown', onPointer);
     document.addEventListener('keydown', onKey);
@@ -242,11 +278,92 @@ function usePopover() {
   return { open, setOpen, ref };
 }
 
+/** A filter button that opens a panel; shows its current value when set. */
+export function FilterButton({ label, value, children, align = 'left', isSet = Boolean(value) }) {
+  const { open, setOpen, ref } = usePopover();
+  return (
+    <div className="popover-anchor" ref={ref}>
+      <button
+        type="button"
+        className={`filter-button${isSet ? ' is-set' : ''}`}
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+      >
+        <span>{label}</span>
+        {value && <span className="filter-value">{value}</span>}
+        <ChevronDownIcon className="icon icon-xs" />
+      </button>
+      {open && (
+        <div className={`popover popover-${align}`} role="dialog" aria-label={label}>
+          {typeof children === 'function' ? children(() => setOpen(false)) : children}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Red bin button that asks for confirmation before deleting. */
+export function DeleteButton({ label, confirmText, confirmLabel = 'Delete', onConfirm, disabled, disabledReason }) {
+  const { open, setOpen, ref } = usePopover();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  function close() {
+    setOpen(false);
+    setError('');
+  }
+
+  async function confirm() {
+    setBusy(true);
+    setError('');
+    try {
+      await onConfirm();
+      close();
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="popover-anchor" ref={ref}>
+      <button
+        type="button"
+        className="icon-button icon-button-danger"
+        aria-label={disabled && disabledReason ? `${label}. ${disabledReason}` : label}
+        title={disabled ? disabledReason : label}
+        aria-expanded={open}
+        disabled={disabled}
+        onClick={() => (open ? close() : setOpen(true))}
+      >
+        <TrashIcon className="icon icon-sm" />
+      </button>
+      {open && (
+        <div className="popover popover-right" role="dialog" aria-label={label}>
+          <div className="confirm">
+            <p className="popover-title">{confirmText}</p>
+            <div className="confirm-actions">
+              <button type="button" className="button button-secondary button-sm" onClick={close} disabled={busy} autoFocus>
+                Cancel
+              </button>
+              <button type="button" className="button button-danger button-sm" onClick={confirm} disabled={busy}>
+                {busy ? 'Deleting…' : confirmLabel}
+              </button>
+            </div>
+            {error && <p className="field-error" role="alert">{error}</p>}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 /**
  * Pick an existing tag or create one by typing a new name. `onApply` gets
  * the tag ({id, name}) or, for a new name, {name} only.
  */
-export function TagPicker({ tags, onApply, label = 'Add tag', className = 'button button-secondary button-sm' }) {
+export function TagPicker({ tags, onApply, label = 'Add tag', className = 'button button-tag button-sm' }) {
   const { open, setOpen, ref } = usePopover();
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
@@ -285,35 +402,36 @@ export function TagPicker({ tags, onApply, label = 'Add tag', className = 'butto
               apply(match || { name: query });
             }}
           >
+            <label className="visually-hidden" htmlFor="tag-name">Tag name</label>
             <input
-              className="popover-input"
+              id="tag-name"
+              className="input"
               autoFocus
               maxLength={60}
-              placeholder="December 2026"
-              aria-label="Tag name"
+              placeholder="Tag name, e.g. December 2026"
               value={text}
               onChange={(event) => setText(event.target.value)}
             />
           </form>
-          <ul className="popover-list">
+          <ul className="menu-list">
             {query && !exists && (
               <li>
-                <button type="button" disabled={busy} onClick={() => apply({ name: query })}>
+                <button type="button" className="menu-item" disabled={busy} onClick={() => apply({ name: query })}>
                   <PlusIcon className="icon icon-sm" /> Create “{query}”
                 </button>
               </li>
             )}
             {matches.map((tag) => (
               <li key={tag.id}>
-                <button type="button" disabled={busy} onClick={() => apply(tag)}>
+                <button type="button" className="menu-item" disabled={busy} onClick={() => apply(tag)}>
                   <TagIcon className="icon icon-sm" /> {tag.name}
-                  {tag.count != null && <span className="popover-count">{tag.count}</span>}
+                  {tag.count != null && <span className="menu-count">{tag.count}</span>}
                 </button>
               </li>
             ))}
-            {!query && !tags.length && <li className="popover-empty">Type a name to create the first tag.</li>}
+            {!query && !tags.length && <li className="popover-help">Type a name to create the first tag.</li>}
           </ul>
-          {error && <p className="popover-error" role="alert">{error}</p>}
+          {error && <p className="field-error" role="alert">{error}</p>}
         </div>
       )}
     </div>
@@ -321,7 +439,7 @@ export function TagPicker({ tags, onApply, label = 'Add tag', className = 'butto
 }
 
 /** Reject with an optional reason. */
-export function RejectButton({ count = 1, onReject, className = 'button button-secondary button-sm button-danger' }) {
+export function RejectButton({ count = 1, onReject, className = 'button button-reject button-sm' }) {
   const { open, setOpen, ref } = usePopover();
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
@@ -353,19 +471,20 @@ export function RejectButton({ count = 1, onReject, className = 'button button-s
             Reject {count === 1 ? 'this candidate' : `${count} candidates`}?
           </p>
           <p className="popover-help">They stay in the database, hidden from lists until restored.</p>
+          <label className="visually-hidden" htmlFor="reject-reason">Reason (optional)</label>
           <input
-            className="popover-input"
+            id="reject-reason"
+            className="input"
             autoFocus
             maxLength={300}
             placeholder="Reason (optional)"
-            aria-label="Reason (optional)"
             value={reason}
             onChange={(event) => setReason(event.target.value)}
           />
-          <button className="button button-sm button-danger-solid" type="submit" disabled={busy}>
-            {busy ? 'Rejecting…' : `Reject ${count === 1 ? '' : count}`.trim()}
+          <button className="button button-danger" type="submit" disabled={busy}>
+            {busy ? 'Rejecting…' : count === 1 ? 'Reject' : `Reject ${count}`}
           </button>
-          {error && <p className="popover-error" role="alert">{error}</p>}
+          {error && <p className="field-error" role="alert">{error}</p>}
         </form>
       )}
     </div>

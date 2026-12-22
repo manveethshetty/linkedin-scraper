@@ -1,323 +1,335 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { apiRequest, submitSearch } from '../api.js';
+import { submitSearch } from '../api.js';
+import { RoleCombobox, TitleChips } from '../RolePicker.jsx';
+import { findRole, suggestTitles, titleOptions, useRoles } from '../roles.js';
+import SearchTable, { useSearches } from '../SearchTable.jsx';
 import {
-  ArrowRightIcon,
-  BriefcaseIcon,
-  MapPinIcon,
-  MinusIcon,
-  PlusIcon,
-  SearchIcon,
-  StatusBadge,
-} from '../components.jsx';
-import { locationLabel, plural, relativeTime } from '../format.js';
+  estimateFetchCost,
+  formatUsd,
+  lastProfileCount,
+  MAX_PROFILES_TO_FETCH,
+  parseProfileCount,
+  rememberProfileCount,
+} from '../format.js';
 
 const LOCATIONS = [
   { value: 'Mangaluru', label: 'Mangaluru' },
   { value: 'Udupi', label: 'Udupi' },
-  { value: 'Both', label: 'Both cities' },
+  { value: 'Both', label: 'Mangaluru or Udupi' },
 ];
 
-const SUGGESTED_ROLES = ['Data Analyst', 'QA Engineer', 'Full Stack Developer', 'UI Designer'];
-
-const STEPS = [
-  {
-    title: 'Discover',
-    text: 'Find profiles for the role and selected location.',
-  },
-  {
-    title: 'Enrich',
-    text: 'Review experience, skills and work history.',
-  },
-  {
-    title: 'Assess',
-    text: 'Compare role fit, experience and location.',
-  },
-];
-
-function UsageGauge({ status }) {
-  if (!status) return null;
-  const used = Math.min(status.profiles_used_today, status.daily_limit);
-  const left = status.daily_limit - used;
-  const share = used / status.daily_limit;
-  const radius = 34;
-  const circumference = 2 * Math.PI * radius;
-  return (
-    <section className="usage card" aria-labelledby="usage-title">
-      <div className="usage-ring" aria-hidden="true">
-        <svg viewBox="0 0 80 80" width="80" height="80">
-          <circle className="usage-track" cx="40" cy="40" r={radius} />
-          <circle
-            className={`usage-arc${left === 0 ? ' usage-arc-full' : ''}`}
-            cx="40"
-            cy="40"
-            r={radius}
-            strokeDasharray={circumference}
-            strokeDashoffset={circumference * (1 - share)}
-          />
-        </svg>
-        <span>{used}</span>
-      </div>
-      <div className="usage-text">
-        <h2 id="usage-title">Today&apos;s profile budget</h2>
-        <p>
-          <strong>{used}</strong> of {status.daily_limit} new profiles fetched
-        </p>
-        <p className="usage-sub">
-          {left === 0
-            ? 'Limit reached. New people are fetched again tomorrow; stored people can still be scored.'
-            : `${left} left today · up to ${Math.min(status.per_run_limit, left)} per search`}
-        </p>
-      </div>
-      {status.verification_pending && (
-        <p className="usage-warning">
-          The old LinkedIn scraper stopped for a verification check. Start a search here to resume
-          scheduled searches.
-        </p>
-      )}
-    </section>
-  );
-}
-
-function RecentSearches({ searches, onDelete, pendingDelete, setPendingDelete, deleting, error, loadError, onRetry }) {
-  return (
-    <section className="recent card" id="history" aria-labelledby="recent-title">
-      <div className="section-head">
-        <h2 id="recent-title">Search history</h2>
-        <span>{plural(searches?.length || 0, 'search', 'searches')}</span>
-      </div>
-      {error && <p className="form-error" role="alert">{error}</p>}
-      {loadError && <div className="history-load-error" role="alert"><span>{loadError}</span><button type="button" onClick={onRetry}>Try again</button></div>}
-      {searches === null && !loadError && <p className="history-empty">Loading saved searches…</p>}
-      {searches?.length === 0 && <p className="history-empty">Your searches will appear here after you run one.</p>}
-      <ul className="recent-list">
-        {(searches || []).map((search) => (
-          <li key={search.search_id}>
-            <Link className="recent-item" to={`/search/${search.search_id}`}>
-              <span className="recent-icon" aria-hidden="true"><BriefcaseIcon /></span>
-              <span className="recent-main">
-                <strong>{search.criteria.technical_role}</strong>
-                <span>
-                  <MapPinIcon className="icon icon-xs" /> {locationLabel(search.criteria.work_location)}
-                  {search.last_run_at && ` · ${relativeTime(search.last_run_at)}`}
-                </span>
-              </span>
-              <span className="recent-meta">
-                <span className="recent-count">
-                  <strong>{search.candidate_count}</strong>
-                  {search.candidate_count === 1 ? 'match' : 'matches'}
-                </span>
-                <StatusBadge status={search.run?.status} />
-              </span>
-            </Link>
-            {pendingDelete === search.search_id ? (
-              <div className="history-confirm">
-                <span>Delete this search?</span>
-                <button type="button" onClick={() => onDelete(search.search_id)} disabled={deleting === search.search_id}>{deleting === search.search_id ? 'Deleting…' : 'Delete'}</button>
-                <button type="button" onClick={() => setPendingDelete(null)} disabled={deleting === search.search_id}>Cancel</button>
-              </div>
-            ) : (
-              <button type="button" className="history-remove" aria-label={`Delete ${search.criteria.technical_role} search`} title={['queued', 'running'].includes(search.run?.status) ? 'Wait for the search to finish' : `Delete ${search.criteria.technical_role} search`} disabled={['queued', 'running'].includes(search.run?.status)} onClick={() => setPendingDelete(search.search_id)}>×</button>
-            )}
-          </li>
-        ))}
-      </ul>
-      <p className="history-note">Deleting a search removes its saved runs. Candidate profiles remain available for other searches.</p>
-    </section>
-  );
-}
+const SUGGESTED_ROLES = ['Data Analyst', 'QA Engineer', 'Full Stack Developer', 'DevOps Engineer', 'ML Engineer', 'UI Designer'];
+const RECENT_LIMIT = 5;
+const NO_TITLES = new Set();
 
 export default function SearchPage() {
   const navigate = useNavigate();
-  const [technicalRole, setTechnicalRole] = useState('');
-  const [minimumExperience, setMinimumExperience] = useState(0);
+  const { searches, setSearches, error: listError, reload } = useSearches();
+  const [role, setRole] = useState('');
+  const { roles } = useRoles();
+  // Related titles ticked for this search, and Gemini's suggestions for a
+  // role that is not in the Role Master.
+  // Ticks belong to the role they were made for: typing another role starts
+  // with none, and going back to the role brings them back.
+  const [tickState, setTickState] = useState({ owner: '', titles: new Set() });
+  const [suggested, setSuggested] = useState(null);
+  const [suggesting, setSuggesting] = useState(false);
+  const [suggestError, setSuggestError] = useState('');
   const [workLocation, setWorkLocation] = useState('Mangaluru');
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
-  const [status, setStatus] = useState(null);
-  const [searches, setSearches] = useState(null);
-  const [pendingDelete, setPendingDelete] = useState(null);
-  const [deleting, setDeleting] = useState(null);
-  const [deleteError, setDeleteError] = useState('');
-  const [historyError, setHistoryError] = useState('');
+  const [minYears, setMinYears] = useState('0');
+  const [profiles, setProfiles] = useState(lastProfileCount);
+  const [errors, setErrors] = useState({});
+  const [submitError, setSubmitError] = useState('');
+  const [starting, setStarting] = useState(false);
 
-  async function loadSearches() {
-    setHistoryError('');
-    try {
-      const payload = await apiRequest('/api/searches');
-      setSearches(payload.searches);
-    } catch {
-      setHistoryError('Could not load saved searches. Check that the backend is running.');
-    }
-  }
-
-  useEffect(() => {
-    let active = true;
-    // Both are optional extras: the form works without them.
-    apiRequest('/api/scraper/status')
-      .then((payload) => active && setStatus(payload))
-      .catch(() => {});
-    apiRequest('/api/searches')
-      .then((payload) => active && setSearches(payload.searches))
-      .catch(() => active && setHistoryError('Could not load saved searches. Check that the backend is running.'));
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  // Roles searched before come first, then common ones.
-  const quickRoles = useMemo(() => {
+  // Roles searched before come first (with the titles they searched), then
+  // common ones.
+  const roleChips = useMemo(() => {
     const seen = new Map();
-    for (const role of [...(searches || []).map((s) => s.criteria.technical_role), ...SUGGESTED_ROLES]) {
-      const key = role.trim().toLowerCase();
-      if (!seen.has(key)) seen.set(key, role.trim());
+    for (const search of searches || []) {
+      const name = search.criteria.technical_role.trim();
+      const key = name.toLowerCase();
+      if (!seen.has(key)) seen.set(key, { name, titles: (search.criteria.search_titles || []).slice(1) });
+    }
+    for (const name of SUGGESTED_ROLES) {
+      if (!seen.has(name.toLowerCase())) seen.set(name.toLowerCase(), { name, titles: [] });
     }
     return [...seen.values()].slice(0, 6);
   }, [searches]);
 
-  function changeYears(delta) {
-    setMinimumExperience((years) => Math.max(0, Math.min(40, Math.round((Number(years) + delta) * 2) / 2)));
+  const roleKey = role.trim().toLowerCase().replace(/\s+/g, ' ');
+  const ticked = tickState.owner === roleKey ? tickState.titles : NO_TITLES;
+  const setTicked = (update) => setTickState((current) => {
+    const mine = current.owner === roleKey ? current.titles : NO_TITLES;
+    return { owner: roleKey, titles: typeof update === 'function' ? update(mine) : update };
+  });
+  const pickedRole = findRole(roles, role);
+  const baseOptions = pickedRole
+    ? titleOptions(pickedRole)
+    : (suggested?.name.toLowerCase() === role.trim().toLowerCase() ? suggested.titles : []);
+  // Titles restored from a recent search stay visible even when the role's
+  // list no longer offers them.
+  const options = [...baseOptions, ...[...ticked].filter((title) => !baseOptions.includes(title))];
+  // Only ticks that belong to what the role field shows now are sent.
+  const searchTitles = [role.trim().replace(/\s+/g, ' '), ...options.filter((title) => ticked.has(title))];
+
+  function changeRole(text) {
+    setRole(text);
+    clearError('role');
+  }
+
+  function chooseRole(name, titles = []) {
+    setRole(name);
+    setTickState({ owner: name.trim().toLowerCase().replace(/\s+/g, ' '), titles: new Set(titles) });
+    setSuggestError('');
+    clearError('role');
+  }
+
+  function toggleTitle(title) {
+    setTicked((current) => {
+      const next = new Set(current);
+      if (next.has(title)) next.delete(title);
+      else next.add(title);
+      return next;
+    });
+  }
+
+  async function suggest() {
+    const name = role.trim().replace(/\s+/g, ' ');
+    if (!name) return;
+    setSuggesting(true);
+    setSuggestError('');
+    try {
+      setSuggested({ name, titles: await suggestTitles(name) });
+    } catch (requestError) {
+      setSuggestError(requestError.message);
+    } finally {
+      setSuggesting(false);
+    }
+  }
+
+  const clearError = (key) => setErrors((current) => (current[key] ? { ...current, [key]: undefined } : current));
+  const profileCount = parseProfileCount(profiles);
+  const cost = estimateFetchCost(profileCount, workLocation);
+
+  function validate() {
+    const found = {};
+    if (!role.trim()) found.role = 'Please enter a role.';
+    const years = Number(minYears);
+    if (minYears === '' || !Number.isFinite(years) || years < 0 || years > 40) {
+      found.minYears = 'Enter 0 to 40 years.';
+    }
+    if (String(profiles).trim() === '') found.profiles = 'Please enter how many profiles to fetch.';
+    else if (profileCount === null) found.profiles = `Enter a whole number from 1 to ${MAX_PROFILES_TO_FETCH}.`;
+    return found;
   }
 
   async function handleSubmit(event) {
     event.preventDefault();
-    setLoading(true);
-    setError('');
+    const found = validate();
+    setErrors(found);
+    setSubmitError('');
+    if (Object.keys(found).length) {
+      const first = ['role', 'minYears', 'profiles'].find((key) => found[key]);
+      document.getElementById(`field-${first}`)?.focus();
+      return;
+    }
+    setStarting(true);
     try {
       const result = await submitSearch({
-        technical_role: technicalRole.trim(),
-        minimum_experience: Number(minimumExperience) || 0,
+        technical_role: searchTitles[0],
+        search_titles: searchTitles,
         work_location: workLocation,
+        minimum_experience: Number(minYears),
+        profiles_to_fetch: profileCount,
       });
+      rememberProfileCount(profileCount);
       navigate(`/search/${result.search_id}`);
     } catch (requestError) {
-      setError(requestError.message);
-      setLoading(false);
-    }
-  }
-
-  async function handleDelete(searchId) {
-    setDeleting(searchId);
-    setDeleteError('');
-    try {
-      await apiRequest(`/api/searches/${searchId}`, { method: 'DELETE' });
-      setSearches((current) => current.filter((search) => search.search_id !== searchId));
-      setPendingDelete(null);
-    } catch (requestError) {
-      setDeleteError(requestError.message);
-    } finally {
-      setDeleting(null);
+      setSubmitError(requestError.message);
+      setStarting(false);
     }
   }
 
   return (
-    <div className="search-page">
-      <div className="dashboard-heading"><div><p className="section-kicker">TALENT DISCOVERY</p><h1>Find candidates</h1><p>Search and review technical talent in Mangaluru and Udupi.</p></div><span>Recruiting workspace</span></div>
-      <section className="hero" aria-labelledby="search-title">
-        <div className="hero-copy">
-          <p className="section-kicker">START HERE</p>
-          <h2 id="search-title">New search</h2>
-          <p className="hero-intro">Choose a role and location. We&apos;ll find profiles and rank candidates by fit.</p>
+    <div>
+      <header className="page-header">
+        <div>
+          <h1>Find candidates</h1>
+          <p className="page-sub">Pick a role and location. TalentScout finds matching LinkedIn profiles and ranks them by how well they fit.</p>
         </div>
+      </header>
 
-        <form className="search-card" onSubmit={handleSubmit} aria-label="New candidate search">
-          <label className="field">
-            <span className="field-label">Role to hire</span>
-            <span className="input-icon">
-              <SearchIcon />
-              <input
-                autoFocus
-                required
-                value={technicalRole}
-                onChange={(event) => setTechnicalRole(event.target.value)}
-                placeholder="e.g. Data Analyst"
-                autoComplete="off"
-              />
-            </span>
-          </label>
-          <div className="quick-roles" role="group" aria-label="Quick picks">
-            {quickRoles.map((role) => (
-              <button
-                type="button"
-                key={role}
-                className={`quick-role${technicalRole.trim().toLowerCase() === role.toLowerCase() ? ' is-active' : ''}`}
-                onClick={() => setTechnicalRole(role)}
-              >
-                {role}
-              </button>
-            ))}
+      <form className="panel search-form" onSubmit={handleSubmit} noValidate aria-label="New candidate search">
+        <div className="search-grid">
+          <div className="field field-role">
+            <label className="field-label" htmlFor="field-role">Role</label>
+            <RoleCombobox
+              id="field-role"
+              value={role}
+              roles={roles}
+              onType={changeRole}
+              onPickRole={(picked) => chooseRole(picked.name)}
+              placeholder="Type a role or skill, e.g. Java"
+              invalid={Boolean(errors.role)}
+              describedBy={errors.role ? 'error-role' : undefined}
+            />
+            {errors.role && <p className="field-error" id="error-role">{errors.role}</p>}
           </div>
-
-          <fieldset className="field">
-            <legend className="field-label">Work location</legend>
-            <div className="segmented">
-              {LOCATIONS.map((option) => (
-                <label key={option.value} className="segment">
-                  <input
-                    type="radio"
-                    name="work_location"
-                    value={option.value}
-                    checked={workLocation === option.value}
-                    onChange={() => setWorkLocation(option.value)}
-                  />
-                  <span><MapPinIcon className="icon icon-xs" /> {option.label}</span>
-                </label>
-              ))}
-            </div>
-          </fieldset>
 
           <div className="field">
-            <label className="field-label" htmlFor="min-years">Minimum experience</label>
-            <div className="stepper">
-              <button type="button" onClick={() => changeYears(-0.5)} aria-label="Half a year less" disabled={Number(minimumExperience) <= 0}>
-                <MinusIcon />
-              </button>
-              <span className="stepper-value">
-                <input
-                  id="min-years"
-                  type="number"
-                  inputMode="decimal"
-                  min="0"
-                  max="40"
-                  step="0.5"
-                  required
-                  value={minimumExperience}
-                  onChange={(event) => setMinimumExperience(event.target.value)}
-                />
-                <span>years</span>
-              </span>
-              <button type="button" onClick={() => changeYears(0.5)} aria-label="Half a year more">
-                <PlusIcon />
-              </button>
-            </div>
-            <p className="field-help">You can adjust this when reviewing results.</p>
+            <label className="field-label" htmlFor="field-location">Location</label>
+            <select
+              id="field-location"
+              className="select"
+              value={workLocation}
+              onChange={(event) => setWorkLocation(event.target.value)}
+            >
+              {LOCATIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+            </select>
           </div>
 
-          {error && <p className="form-error" role="alert">{error}</p>}
-          <button className="button button-primary button-lg" type="submit" disabled={loading}>
-            {loading ? <><span className="spinner" aria-hidden="true" /> Starting search…</> : <>Find candidates <ArrowRightIcon /></>}
+          <div className="field">
+            <label className="field-label" htmlFor="field-minYears">Min. years</label>
+            <input
+              id="field-minYears"
+              className="input input-number"
+              type="number"
+              inputMode="decimal"
+              min="0"
+              max="40"
+              step="0.5"
+              value={minYears}
+              onChange={(event) => { setMinYears(event.target.value); clearError('minYears'); }}
+              aria-invalid={Boolean(errors.minYears)}
+              aria-describedby={errors.minYears ? 'error-minYears' : undefined}
+            />
+            {errors.minYears && <p className="field-error" id="error-minYears">{errors.minYears}</p>}
+          </div>
+
+          <div className="field">
+            <label className="field-label" htmlFor="field-profiles">Profiles to fetch</label>
+            <input
+              id="field-profiles"
+              className="input input-number"
+              type="number"
+              inputMode="numeric"
+              min="1"
+              max={MAX_PROFILES_TO_FETCH}
+              step="1"
+              placeholder="e.g. 50"
+              value={profiles}
+              onChange={(event) => { setProfiles(event.target.value); clearError('profiles'); }}
+              aria-invalid={Boolean(errors.profiles)}
+              aria-describedby={errors.profiles ? 'error-profiles' : 'help-profiles'}
+            />
+            {errors.profiles ? (
+              <p className="field-error" id="error-profiles" role="alert">{errors.profiles}</p>
+            ) : (
+              <p className="field-help" id="help-profiles">
+                {cost != null ? `Est. Apify cost up to ${formatUsd(cost)}` : `New people only, 1–${MAX_PROFILES_TO_FETCH}`}
+              </p>
+            )}
+          </div>
+
+          <button className="button button-primary" type="submit" disabled={starting}>
+            {starting ? 'Starting…' : 'Find candidates'}
           </button>
-        </form>
-      </section>
+        </div>
 
-      <section className="how" aria-label="How a search works">
-        {STEPS.map(({ title, text }, index) => (
-          <article className="how-step" key={title}>
-            <span className="how-icon" aria-hidden="true">0{index + 1}</span>
-            <div>
-              <h2>{title}</h2>
-              <p>{text}</p>
-            </div>
-          </article>
-        ))}
-      </section>
+        {role.trim() && (
+          <div className="title-panel">
+            {pickedRole ? (
+              options.length > 0 && (
+                <>
+                  <div className="title-panel-head">
+                    <p className="title-panel-label">Also search LinkedIn for</p>
+                    <div className="title-panel-links">
+                      <button className="link-button" type="button" onClick={() => setTicked(new Set(options))}>Tick all</button>
+                      {ticked.size > 0 && (
+                        <button className="link-button" type="button" onClick={() => setTicked(new Set())}>Clear</button>
+                      )}
+                    </div>
+                  </div>
+                  <TitleChips
+                    label={`Related titles for ${pickedRole.name}`}
+                    fixed={pickedRole.name}
+                    options={options}
+                    selected={ticked}
+                    onToggle={toggleTitle}
+                  />
+                </>
+              )
+            ) : (
+              <>
+                <div className="title-panel-head">
+                  <p className="title-panel-label">
+                    {roles ? `“${role.trim()}” isn't in the Role Master.` : 'Loading roles…'}
+                  </p>
+                  {roles && (
+                    <div className="title-panel-links">
+                      <button className="link-button" type="button" onClick={suggest} disabled={suggesting}>
+                        {suggesting ? 'Asking Gemini…' : 'Suggest related titles'}
+                      </button>
+                      <Link to="/roles">Open Role Master</Link>
+                    </div>
+                  )}
+                </div>
+                {options.length > 0 && (
+                  <TitleChips
+                    label="Suggested related titles"
+                    fixed={role.trim()}
+                    options={options}
+                    selected={ticked}
+                    onToggle={toggleTitle}
+                  />
+                )}
+                {suggested && !baseOptions.length && suggested.name.toLowerCase() === role.trim().toLowerCase() && (
+                  <p className="field-help">Gemini found no related titles. The role is searched on its own.</p>
+                )}
+                {suggestError && <p className="field-error" role="alert">{suggestError}</p>}
+              </>
+            )}
+            {searchTitles.length > 1 && (
+              <p className="field-help">
+                One search covers {searchTitles.length} titles. Results come in LinkedIn's order, at the same cost per page.
+              </p>
+            )}
+          </div>
+        )}
 
-      <div className="search-lower">
-        <RecentSearches searches={searches} onDelete={handleDelete} pendingDelete={pendingDelete} setPendingDelete={setPendingDelete} deleting={deleting} error={deleteError} loadError={historyError} onRetry={loadSearches} />
-        <aside>
-          <UsageGauge status={status} />
-        </aside>
-      </div>
+        <div className="role-chips" role="group" aria-label="Suggested roles">
+          {roleChips.map(({ name, titles }) => (
+            <button
+              type="button"
+              key={name}
+              className="role-chip"
+              aria-pressed={role.trim().toLowerCase() === name.toLowerCase()}
+              title={titles.length ? `With ${titles.join(', ')}` : undefined}
+              onClick={() => chooseRole(name, titles)}
+            >
+              {name}{titles.length > 0 && <span className="role-chip-extra"> +{titles.length}</span>}
+            </button>
+          ))}
+        </div>
+        {submitError && <p className="form-error" role="alert">{submitError}</p>}
+      </form>
+
+      <section className="panel section-gap" aria-labelledby="recent-title">
+        <div className="panel-header">
+          <h2 className="panel-title" id="recent-title">Recent searches</h2>
+          {searches?.length > RECENT_LIMIT && <Link to="/history">View all {searches.length}</Link>}
+        </div>
+        <SearchTable
+          searches={searches}
+          error={listError}
+          onRetry={reload}
+          limit={RECENT_LIMIT}
+          onDeleted={(id) => setSearches((current) => current.filter((search) => search.search_id !== id))}
+          emptyText="Your first search will appear here."
+        />
+      </section>
     </div>
   );
 }

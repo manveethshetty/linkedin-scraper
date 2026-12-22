@@ -151,3 +151,70 @@ export function secondsBetween(startIso, endIso, now = Date.now()) {
 export function plural(count, one, many = `${one}s`) {
   return `${count} ${count === 1 ? one : many}`;
 }
+
+/** "QA Engineer · Mangaluru · 2+ yrs" for a search's criteria. */
+export function searchLabel(criteria, minimumYears) {
+  if (!criteria) return '';
+  const years = minimumYears ?? criteria.minimum_experience;
+  const parts = [criteria.technical_role, locationLabel(criteria.work_location)];
+  if (years != null) parts.push(`${years}+ yrs`);
+  return parts.join(' · ');
+}
+
+export const MAX_PROFILES_TO_FETCH = 500;
+const PROFILE_PRICE_USD = 0.004;  // Apify profile scraper, per profile
+const PAGE_PRICE_USD = 0.1;       // Apify profile search, per page of 25
+const PAGE_SIZE = 25;
+
+/**
+ * Highest likely Apify cost of fetching `count` new profiles, mirroring the
+ * backend's paging (api_source.pages_per_city): each city reads enough pages
+ * for its share plus one.
+ */
+export function estimateFetchCost(count, workLocation) {
+  if (!Number.isInteger(count) || count < 1) return null;
+  const cities = workLocation === 'Both' ? 2 : 1;
+  const share = Math.ceil(count / cities);
+  const pages = cities * Math.min(100, Math.ceil(share / PAGE_SIZE) + 1);
+  return count * PROFILE_PRICE_USD + pages * PAGE_PRICE_USD;
+}
+
+export function formatUsd(amount) {
+  return `$${amount.toFixed(2)}`;
+}
+
+/** Whole number 1-500 from a form field, or null. */
+export function parseProfileCount(value) {
+  const text = String(value ?? '').trim();
+  if (!/^\d+$/.test(text)) return null;
+  const count = Number(text);
+  return count >= 1 && count <= MAX_PROFILES_TO_FETCH ? count : null;
+}
+
+const LAST_COUNT_KEY = 'talentscout.profilesToFetch';
+
+export function lastProfileCount() {
+  try {
+    return window.localStorage.getItem(LAST_COUNT_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function rememberProfileCount(count) {
+  try {
+    window.localStorage.setItem(LAST_COUNT_KEY, String(count));
+  } catch {
+    // Private mode: the field just starts empty next time.
+  }
+}
+
+/** Plain-text label for a run's state in tables. */
+export function runLabel(run) {
+  if (!run) return 'Not run';
+  if (run.status === 'running') return 'Running';
+  if (run.status === 'queued') return 'Queued';
+  if (run.status === 'failed') return 'Failed';
+  if (run.status === 'verification_required') return 'Stopped';
+  return relativeTime(run.finished_at || run.started_at) || 'Completed';
+}

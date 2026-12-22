@@ -242,3 +242,74 @@ def screen_for_role(technical_role, people):
     raise GeminiServiceError(
         "Gemini returned an invalid shortlist after 2 attempts."
     ) from last_validation_error
+
+
+TITLE_SUGGESTION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "titles": {"type": "array", "items": {"type": "string"}, "maxItems": 10},
+    },
+    "required": ["titles"],
+    "additionalProperties": False,
+}
+
+
+def suggest_titles(role):
+    """Up to 10 LinkedIn job titles people in the same role use, for the Role
+    Master's "Suggest related titles". Only the role name is sent."""
+    role = " ".join(str(role or "").split())
+    if not role:
+        raise GeminiServiceError("Enter a role first.")
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise GeminiServiceError("Set GEMINI_API_KEY in the project .env file.")
+    prompt = (
+        "A recruiter in India is searching LinkedIn by current job title. List "
+        "up to 10 other job titles that people doing the same job, or a very "
+        "closely related job in the same field, actually write on LinkedIn India. "
+        "For 'AI Engineer': Gen AI Engineer, Agentic AI Engineer, LLM Engineer. "
+        "Rules: same field only (never a different discipline that shares a "
+        "word, such as test engineers for a developer role); no seniority words "
+        "(Senior, Lead, Junior, Intern, Trainee, Head); no company names; no "
+        "titles broad enough to match other industries; do not repeat the role "
+        "itself. Return only JSON with titles.\n\n"
+        f"Role:\n{role[:100]}"
+    )
+    try:
+        client = genai.Client(api_key=api_key)
+    except Exception as error:
+        raise GeminiServiceError(
+            f"Gemini client initialization failed ({type(error).__name__})."
+        ) from error
+    last_validation_error = None
+    for _ in range(2):
+        try:
+            response = _generate(
+                client,
+                model=os.getenv("GEMINI_MODEL", DEFAULT_MODEL),
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_json_schema=TITLE_SUGGESTION_SCHEMA,
+                    temperature=0.2,
+                ),
+            )
+            result = json.loads(response.text or "")
+            validate(instance=result, schema=TITLE_SUGGESTION_SCHEMA)
+            seen = {role.casefold()}
+            titles = []
+            for title in result["titles"]:
+                title = " ".join(title.split())[:100]
+                if title and title.casefold() not in seen:
+                    seen.add(title.casefold())
+                    titles.append(title)
+            return titles[:10]
+        except (json.JSONDecodeError, ValidationError, TypeError) as error:
+            last_validation_error = error
+        except Exception as error:
+            raise GeminiServiceError(
+                f"Gemini title suggestions failed ({_describe(error)})."
+            ) from error
+    raise GeminiServiceError(
+        "Gemini returned invalid title suggestions after 2 attempts."
+    ) from last_validation_error

@@ -43,5 +43,8 @@ def create_app(test_config=None):
         from .services.runs import fail_interrupted_runs
 
         fail_interrupted_runs()
+        from .services.role_master import seed_roles
+
+        seed_roles()
 
     return app

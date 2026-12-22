@@ -34,11 +34,66 @@ def validate_criteria(payload):
     if not math.isfinite(experience) or experience < 0:
         raise ValueError("minimum_experience must be a non-negative number.")
 
+    role = " ".join(role.split())
     return {
-        "technical_role": role.strip(),
+        "technical_role": role,
         "minimum_experience": float(experience),
         "work_location": location,
+        "search_titles": normalize_search_titles(role, payload.get("search_titles")),
     }
+
+
+# The role plus the related titles a recruiter ticked (a role has at most 10,
+# plus a few related roles).
+MAX_SEARCH_TITLES = 16
+MAX_SEARCH_TITLE_LENGTH = 100
+
+
+def normalize_search_titles(role, titles):
+    """[role, ...ticked titles]: trimmed, de-duplicated case-insensitively,
+    the role always first. A missing list means the role alone."""
+    if titles is None:
+        titles = []
+    if not isinstance(titles, list) or not all(isinstance(t, str) for t in titles):
+        raise ValueError("search_titles must be a list of job titles.")
+    result, seen = [role], {role.casefold()}
+    for title in titles:
+        title = " ".join(title.split())
+        if not title or title.casefold() in seen:
+            continue
+        if len(title) > MAX_SEARCH_TITLE_LENGTH:
+            raise ValueError(
+                f"Each job title must be at most {MAX_SEARCH_TITLE_LENGTH} characters."
+            )
+        seen.add(title.casefold())
+        result.append(title)
+    if len(result) > MAX_SEARCH_TITLES:
+        raise ValueError(f"Choose at most {MAX_SEARCH_TITLES - 1} related titles.")
+    return result
+
+
+MAX_PROFILES_TO_FETCH = 500
+PROFILES_TO_FETCH_MESSAGE = "Please enter how many profiles to fetch."
+
+
+def validate_profiles_to_fetch(payload):
+    """The number of new profiles a search may fetch: required, 1-500.
+
+    There is deliberately no default: the person starting a search decides
+    how many paid profile fetches it makes.
+    """
+    value = payload.get("profiles_to_fetch") if isinstance(payload, dict) else None
+    if isinstance(value, str) and value.strip().isdigit():
+        value = int(value.strip())
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(PROFILES_TO_FETCH_MESSAGE)
+    if not 1 <= value <= MAX_PROFILES_TO_FETCH:
+        raise ValueError(
+            f"Profiles to fetch must be between 1 and {MAX_PROFILES_TO_FETCH}."
+        )
+    return value
 
 
 # Part of every assessment fingerprint: raise it when the Gemini prompt or
@@ -293,9 +348,17 @@ def get_or_create_search(criteria):
     fingerprint = criteria_fingerprint(criteria)
     search = Search.query.filter_by(criteria_hash=fingerprint).first()
     if search:
-        # The newest experience value becomes the results page's default filter.
+        # The newest experience value becomes the results page's default
+        # filter, and the newest ticked titles what Run again searches.
+        changed = False
         if search.minimum_experience != criteria["minimum_experience"]:
             search.minimum_experience = criteria["minimum_experience"]
+            changed = True
+        titles = criteria.get("search_titles")
+        if titles and titles != search_criteria(search)["search_titles"]:
+            search.search_titles = titles
+            changed = True
+        if changed:
             db.session.commit()
         return search
 
@@ -304,6 +367,7 @@ def get_or_create_search(criteria):
         technical_role=criteria["technical_role"],
         minimum_experience=criteria["minimum_experience"],
         work_location=criteria["work_location"],
+        search_titles=criteria.get("search_titles"),
     )
     db.session.add(search)
     db.session.commit()
@@ -457,7 +521,17 @@ def search_criteria(search):
         "technical_role": search.technical_role,
         "minimum_experience": search.minimum_experience,
         "work_location": search.work_location,
+        "search_titles": saved_search_titles(search),
     }
+
+
+def saved_search_titles(search):
+    """The job titles a saved search looks for, role first. Searches from
+    before the Role Master searched the role alone."""
+    titles = search.search_titles if isinstance(search.search_titles, list) else []
+    role = search.technical_role
+    extras = [t for t in titles[1:] if isinstance(t, str)] if titles else []
+    return normalize_search_titles(role, extras)
 
 
 def _candidate_record(candidate):
@@ -467,7 +541,7 @@ def _candidate_record(candidate):
     }
 
 
-def execute_saved_search(search, on_progress=None):
+def execute_saved_search(search, on_progress=None, profiles_to_fetch=None):
     criteria = search_criteria(search)
     role_query = normalize_role_query(search.technical_role)
 
@@ -492,6 +566,7 @@ def execute_saved_search(search, on_progress=None):
         known_profile_urls,
         sorted(blocked_hashes),
         on_progress=on_progress,
+        profiles_to_fetch=profiles_to_fetch,
     )
     if isinstance(source_result, dict):
         supplied_records = source_result.get("candidates", [])
@@ -508,7 +583,7 @@ def execute_saved_search(search, on_progress=None):
     ):
         raise CandidateDataError("Candidate source returned invalid known profile URLs.")
 
-    # 1. Upsert everyone the scraper returned into candidates, by linkedin_url.
+    # 1. Upsert everyone the source returned into candidates, by linkedin_url.
     # Commit each valid profile so a bad record later in the batch cannot
     # discard candidates the scraper already finished processing.
     relevant_urls = set()
@@ -750,6 +825,7 @@ def serialize_candidate(candidate):
         "skills": candidate.skills or [],
         "employment_history": candidate.employment_history or [],
         "last_seen_at": candidate.last_seen_at.isoformat(),
+        "created_at": candidate.created_at.isoformat() if candidate.created_at else None,
         "rejected": candidate.rejected_at is not None,
         "rejected_at": candidate.rejected_at.isoformat() if candidate.rejected_at else None,
         "rejection_reason": candidate.rejection_reason,

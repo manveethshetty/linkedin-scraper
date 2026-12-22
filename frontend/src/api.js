@@ -1,5 +1,4 @@
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '';
-const N8N_SEARCH_WEBHOOK_URL = import.meta.env.VITE_N8N_SEARCH_WEBHOOK_URL || '';
 
 async function requestJson(url, options = {}) {
   const response = await fetch(url, {
@@ -23,14 +22,13 @@ export function apiRequest(path, options = {}) {
   return requestJson(`${API_BASE_URL}${path}`, options);
 }
 
-export function submitSearch(criteria) {
-  return requestJson(
-    N8N_SEARCH_WEBHOOK_URL || `${API_BASE_URL}/api/search`,
-    {
-      method: 'POST',
-      body: JSON.stringify(criteria),
-    },
-  );
+/** Start a search: criteria plus profiles_to_fetch (required, 1-500). */
+export function submitSearch(search) {
+  return apiRequest('/api/search', { method: 'POST', body: JSON.stringify(search) });
+}
+
+export function deleteSearch(searchId) {
+  return apiRequest(`/api/searches/${encodeURIComponent(searchId)}`, { method: 'DELETE' });
 }
 
 function postJson(path, body, method = 'POST') {

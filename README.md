@@ -1,14 +1,17 @@
 # TalentScout
 
-AI talent discovery for Mangaluru and Udupi. Name a role. TalentScout then:
+AI talent discovery for Mangaluru and Udupi. Name a role and how many profiles to fetch. TalentScout then:
 
 1. finds matching professionals on LinkedIn through a people-data API (no LinkedIn login);
 2. reads their full profiles (jobs, skills, About);
 3. has Gemini score each one for the role.
 
-People are ranked by a match score:
+Two scores, labelled everywhere:
 
-| Part | Weight |
+- **Role fit** (0–100): how well the person fits the role alone. The Candidates list shows it.
+- **Overall match**: role fit combined with experience and location for one search (role, city, minimum years). Search results and the profile show it. A person assessed for several roles has a role switcher on their profile, which opens on their best role fit.
+
+| Part of the overall match | Weight |
 | --- | --- |
 | Role fit | 50% |
 | Experience | 35% |
@@ -29,15 +32,23 @@ The results page shows the run live: a percentage, the current stage, counts, an
 
 - **Main source:** Apify's `harvestapi` actors.
 - **Backup:** the LinkedIn Master API on RapidAPI, used automatically when Apify fails or finds nobody.
-- **Limit:** at most 50 new profiles a day.
+- **Profiles to fetch:** entered on the search form (1–500, required). A search fetches up to that many *new* people; people already stored are rescored instead. The form shows an estimated Apify cost. There is no daily cap.
 
-## Candidate Bank
+## Role Master
 
-**Candidate Bank** in the sidebar lists everyone stored in the database, whichever search found them. Filtering uses no Apify or Gemini credit.
+**Role Master** in the sidebar is the list of roles recruiters pick on the Search page, so nobody needs to know the technical names. It starts with about 115 IT roles in 17 departments (Backend, Data, QA, DevOps & Cloud, SAP, Salesforce and more), each with the related titles people use on LinkedIn: AI Engineer comes with Gen AI Engineer, Agentic AI Engineer, LLM Engineer and others.
 
-- **Filters:** experience range, location, company (current or past), job title or field, role fit, job hopper, current employment, and tags.
+- **Search page:** type a role or a skill ("selenium" finds Automation Test Engineer), pick it, and tick the related titles to search too. One search covers every ticked title, in LinkedIn's own order, at the same cost per page. A role that isn't in the list can still be typed; **Suggest related titles** asks Gemini for titles to tick.
+- **Role Master page:** find, add, edit and archive roles. **Suggest with AI** proposes related titles for a role. Archived roles leave the pickers but keep their history.
+- The starting list is `backend/app/data/role_catalog.json`, written for this project; [O*NET Job Titles](https://www.onetcenter.org/database.html) (CC BY 4.0) was used only as a cross-check. Roles added or changed in the app are never overwritten by it.
+
+## Candidates and History
+
+**Candidates** in the sidebar lists everyone stored in the database, whichever search found them. Filtering uses no Apify or Gemini credit. **History** lists every saved search.
+
+- **Filters** (filter buttons above the table): experience range, location, company (current or past), job title or field, role fit, job hopper, current employment, and tags.
 - **Tags:** select people and use **Add tag** to group them under a name such as "December 2026".
-- **Reject:** marks people as rejected without deleting them. They are hidden on the Bank and on every search's results until you turn on **Show rejected**, and can be restored.
+- **Reject:** marks people as rejected without deleting them. They are hidden on the Candidates list and on every search's results, and can be restored. The **Status** filter switches the list between Active, Rejected (only the rejected list, newest first) and All.
 
 ## Project layout
 
@@ -45,9 +56,7 @@ The results page shows the run live: a percentage, the current stage, counts, an
 | --- | --- |
 | `backend/` | Flask API, search worker, API candidate source, Gemini scoring, tests |
 | `backend/migrations/` | SQL to apply by hand, in order, to an existing database |
-| `frontend/` | React 19 + Vite app (search, live run tracker, results, candidate profiles) |
-| `n8n/` | Workflows for the scheduled daily search and the search webhook |
-| `scraper/` | Legacy Playwright scraper. Logs in with a LinkedIn account, so it is opt-in only (`CANDIDATE_SOURCE=linkedin_scraper`) |
+| `frontend/` | React 19 + Vite app (search, history, live run tracker, results, Candidates, profiles) |
 | `output/` | Run state and CSV backups (git-ignored) |
 
 ## Setup
@@ -63,9 +72,9 @@ The results page shows the run live: a percentage, the current stage, counts, an
    - `GEMINI_API_KEY`
    - `APIFY_API_TOKEN`
    - `RAPIDAPI_KEY`, if you use the backup
-   - `INTERNAL_API_TOKEN`
+   - `INTERNAL_API_TOKEN`, for the privacy deletion route
 
-3. For an existing database, apply the files in `backend/migrations/` in order. A new database is created on first start.
+3. For an existing database, apply the files in `backend/migrations/` in order (`008_role_master.sql` adds the Role Master). A new database is created on first start, and the Role Master is filled from the catalog when the backend starts.
 
 4. Start the backend and the frontend:
 

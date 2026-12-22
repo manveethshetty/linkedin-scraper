@@ -12,7 +12,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import create_app
 from app.extensions import db
 from app.models import BlockedProfile, Candidate, RoleScore, RoleScreening, Search, SearchRun
-from app.services.candidate_source import VerificationRequiredError
 from app.services.gemini import GeminiServiceError
 from app.services import scraper_status
 from app.services.search import (
@@ -32,6 +31,7 @@ PAYLOAD = {
     "technical_role": "Machine Learning Engineer",
     "minimum_experience": 2,
     "work_location": "Mangaluru",
+    "profiles_to_fetch": 20,
 }
 ASSESSMENT = {
     "role_match": 80,
@@ -90,6 +90,53 @@ class SearchServiceTests(unittest.TestCase):
         self.assertEqual(details["employment_history"], [])
         self.assertEqual(details["skills"], [])
         self.assertEqual(details["source_url"], record["source_url"])
+
+    def test_ticked_titles_are_saved_and_reach_the_source(self):
+        app = create_app(TEST_CONFIG)
+        payload = {**PAYLOAD, "search_titles": [
+            "Machine Learning Engineer", " Deep  Learning Engineer", "deep learning engineer", "",
+        ]}
+        with app.test_client() as client, patch(
+            "app.services.search.search_candidates", return_value=[]
+        ) as source:
+            body = client.post("/api/search", json=payload).get_json()
+            self.assertEqual(
+                source.call_args.args[0]["search_titles"],
+                ["Machine Learning Engineer", "Deep Learning Engineer"],
+            )
+            self.assertEqual(body["criteria"]["search_titles"],
+                             ["Machine Learning Engineer", "Deep Learning Engineer"])
+            # Run again without titles (an old client) keeps the saved ones;
+            # new ticked titles replace them.
+            again = client.post("/api/search", json={**PAYLOAD, "search_titles": [
+                "ML Engineer"]}).get_json()
+            self.assertEqual(again["search_id"], body["search_id"])
+            listed = client.get(f"/api/search/{body['search_id']}/candidates").get_json()
+        self.assertEqual(listed["criteria"]["search_titles"],
+                         ["Machine Learning Engineer", "ML Engineer"])
+
+    def test_old_payloads_and_old_searches_search_the_role_alone(self):
+        app = create_app(TEST_CONFIG)
+        with app.test_client() as client, patch(
+            "app.services.search.search_candidates", return_value=[]
+        ) as source:
+            body = client.post("/api/search", json=PAYLOAD).get_json()
+        self.assertEqual(source.call_args.args[0]["search_titles"], ["Machine Learning Engineer"])
+        with app.app_context():
+            search = db.session.get(Search, body["search_id"])
+            search.search_titles = None  # a search saved before migration 008
+            db.session.commit()
+            from app.services.search import search_criteria
+            self.assertEqual(search_criteria(search)["search_titles"],
+                             ["Machine Learning Engineer"])
+
+    def test_invalid_search_titles_are_refused(self):
+        app = create_app(TEST_CONFIG)
+        with app.test_client() as client:
+            for titles in ("Data", [1], ["x" * 101], [f"Title {i}" for i in range(16)]):
+                with self.subTest(titles=titles):
+                    response = client.post("/api/search", json={**PAYLOAD, "search_titles": titles})
+                    self.assertEqual(response.status_code, 400)
 
     def test_search_startup_error_returns_json_500(self):
         app = create_app(TEST_CONFIG)
@@ -223,6 +270,7 @@ class SearchServiceTests(unittest.TestCase):
                     "technical_role": "Machine Learning Engineer",
                     "minimum_experience": 2,
                     "work_location": "Mangaluru",
+                    "profiles_to_fetch": 10,
                 }
                 first_response = client.post("/api/search", json=payload)
                 self.assertEqual(first_response.status_code, 200)
@@ -339,33 +387,6 @@ class SearchServiceTests(unittest.TestCase):
             hashes = {row.url_hash for row in BlockedProfile.query.all()}
         self.assertIn(profile_url_hash(member_id_url(member)), hashes)
 
-    def test_verification_stops_run_and_pauses_daily_searches(self):
-        app = create_app(TEST_CONFIG)
-        # Only the Playwright scraper logs in, so only it can be stopped by a check.
-        with app.test_client() as client, patch.dict(
-            os.environ,
-            {"INTERNAL_API_TOKEN": "test-token", "CANDIDATE_SOURCE": "linkedin_scraper"},
-        ), patch(
-            "app.services.search.search_candidates",
-            side_effect=VerificationRequiredError("LinkedIn asked for phone verification."),
-        ):
-            response = client.post("/api/search", json=PAYLOAD)
-            body = response.get_json()
-            self.assertEqual(response.status_code, 200)
-            self.assertEqual(body["run"]["status"], "verification_required")
-            self.assertIn("phone verification", body["run"]["message"])
-
-            results = client.get(f"/api/search/{body['search_id']}/candidates")
-            self.assertEqual(
-                results.get_json()["run"]["status"], "verification_required"
-            )
-
-            daily = client.post(
-                "/api/internal/daily-search",
-                headers={"Authorization": "Bearer test-token"},
-            )
-            self.assertEqual(daily.status_code, 409)
-
     def test_gemini_failure_keeps_earlier_assessments_for_next_run(self):
         app = create_app(TEST_CONFIG)
         records = [make_candidate("first"), make_candidate("second")]
@@ -470,9 +491,29 @@ class SearchServiceTests(unittest.TestCase):
                 [("data analyst", 40)],
             )
 
-            latest = client.get(f"/api/candidates/{candidate_id}").get_json()["candidate"]
-            self.assertEqual(latest["role_query"], "data analyst")
-            self.assertEqual(latest["search_id"], data["search_id"])
+            # Without a search the profile opens on the best role fit (80 for
+            # ML), even though Data Analyst was assessed more recently.
+            best = client.get(f"/api/candidates/{candidate_id}").get_json()["candidate"]
+            self.assertEqual(best["role_query"], "machine learning engineer")
+            self.assertEqual(best["search_id"], ml["search_id"])
+
+            picked = client.get(
+                f"/api/candidates/{candidate_id}?role=Data%20Analyst"
+            ).get_json()["candidate"]
+            self.assertEqual(picked["role_query"], "data analyst")
+            self.assertEqual(picked["ai_score"], 40)
+            self.assertEqual(picked["search_id"], data["search_id"])
+            # 40*0.5 + 100*0.35 + 100*0.15
+            self.assertEqual(picked["final_score"], 70)
+            self.assertEqual(
+                [(r["role_query"], r["ai_score"], r["final_score"], r["search_id"])
+                 for r in picked["scored_roles"]],
+                [("machine learning engineer", 80, 90, ml["search_id"]),
+                 ("data analyst", 40, 70, data["search_id"])],
+            )
+            self.assertEqual(client.get(
+                f"/api/candidates/{candidate_id}?role=QA%20Engineer").status_code, 404)
+
 
     def test_deleting_candidate_removes_role_scores(self):
         app = create_app(TEST_CONFIG)
@@ -559,43 +600,6 @@ class SearchServiceTests(unittest.TestCase):
             self.assertEqual(len(client.get(f"/api/search/{second['search_id']}/candidates").get_json()["candidates"]), 1)
         with app.app_context():
             self.assertEqual(RoleScore.query.count(), 1)
-
-    def test_scraper_status_counts_todays_profiles_only(self):
-        app = create_app(TEST_CONFIG)
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            scraper_status, "OUTPUT_DIR", Path(directory)
-        ), patch.dict(
-            os.environ, {"MAX_PROFILES_PER_RUN": "5", "CANDIDATE_SOURCE": "linkedin_scraper"}
-        ), app.test_client() as client:
-            state = Path(directory) / "scrape-daily-limit.json"
-            state.write_text(
-                json.dumps({"date": date.today().isoformat(),
-                            "visited_urls": ["a", "b", "c"]}),
-                encoding="utf-8",
-            )
-            today = client.get("/api/scraper/status").get_json()
-            state.write_text(
-                json.dumps({"date": "2000-01-01", "visited_urls": ["a"]}),
-                encoding="utf-8",
-            )
-            stale = client.get("/api/scraper/status").get_json()
-
-        self.assertEqual(today["profiles_used_today"], 3)
-        self.assertEqual(today["daily_limit"], 50)
-        self.assertEqual(today["per_run_limit"], 5)
-        self.assertFalse(today["verification_pending"])
-        self.assertNotIn("visited_urls", today)
-        self.assertEqual(stale["profiles_used_today"], 0)
-
-    def test_backend_daily_limit_matches_scraper(self):
-        root = str(Path(__file__).resolve().parents[2] / "scraper")
-        sys.path.insert(0, root)
-        try:
-            import search as scraper
-        finally:
-            sys.path.remove(root)
-        self.assertEqual(scraper_status.DAILY_PROFILE_LIMIT, scraper.DAILY_PROFILE_LIMIT)
-
 
     def test_stored_person_is_scored_for_a_new_role_without_scraping(self):
         """The Aditya case: found by one role's search, ranked in another's."""
@@ -849,18 +853,60 @@ class SearchServiceTests(unittest.TestCase):
         self.assertEqual(body["hidden_count"], 0)
 
 
-    def test_run_flags_a_captcha_wait(self):
-        from app.services.runs import CAPTCHA_WAITING_MESSAGE, serialize_run
+    def test_search_needs_a_number_of_profiles(self):
+        app = create_app(TEST_CONFIG)
+        with app.test_client() as client, patch(
+            "app.services.search.search_candidates"
+        ) as source:
+            without = {key: value for key, value in PAYLOAD.items() if key != "profiles_to_fetch"}
+            for body in (without, {**PAYLOAD, "profiles_to_fetch": None},
+                         {**PAYLOAD, "profiles_to_fetch": "lots"}):
+                response = client.post("/api/search", json=body)
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.get_json()["error"],
+                                 "Please enter how many profiles to fetch.")
+            for out_of_range in (0, 501, 2.5):
+                response = client.post("/api/search", json={**PAYLOAD, "profiles_to_fetch": out_of_range})
+                self.assertEqual(response.status_code, 400)
+            source.assert_not_called()
+        with app.app_context():
+            self.assertEqual(Search.query.count(), 0)
+            self.assertEqual(SearchRun.query.count(), 0)
 
-        waiting = SearchRun(search_id="x", status="running", message=CAPTCHA_WAITING_MESSAGE)
-        self.assertEqual(serialize_run(waiting)["waiting_for"], "captcha")
-        self.assertEqual(serialize_run(waiting)["captcha_wait_minutes"], 5)
-        for run in (
-            SearchRun(search_id="x", status="completed", message=CAPTCHA_WAITING_MESSAGE),
-            SearchRun(search_id="x", status="running", message="Visiting profile 2 of 5"),
-            SearchRun(search_id="x", status="running", message=None),
-        ):
-            self.assertIsNone(serialize_run(run)["waiting_for"])
+    def test_the_number_of_profiles_reaches_the_source_and_the_run(self):
+        app = create_app(TEST_CONFIG)
+        with app.test_client() as client, patch(
+            "app.services.search.search_candidates", return_value=[]
+        ) as source:
+            body = client.post("/api/search", json={**PAYLOAD, "profiles_to_fetch": "120"}).get_json()
+        self.assertEqual(source.call_args.kwargs["profiles_to_fetch"], 120)
+        self.assertEqual(body["run"]["profiles_to_fetch"], 120)
+        self.assertIsNone(body["run"]["waiting_for"])
+
+    def test_n8n_routes_are_gone(self):
+        app = create_app(TEST_CONFIG)
+        with app.test_client() as client, patch.dict(os.environ, {"INTERNAL_API_TOKEN": "t"}):
+            headers = {"Authorization": "Bearer t"}
+            self.assertEqual(client.post("/api/internal/search", json=PAYLOAD,
+                                         headers=headers).status_code, 404)
+            self.assertEqual(client.post("/api/internal/daily-search",
+                                         headers=headers).status_code, 404)
+
+    def test_status_counts_todays_api_profiles_without_a_cap(self):
+        app = create_app(TEST_CONFIG)
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            scraper_status, "OUTPUT_DIR", Path(directory)
+        ), app.test_client() as client:
+            usage = Path(directory) / "api-daily-usage.json"
+            usage.write_text(json.dumps({"date": date.today().isoformat(), "profiles": 3}),
+                             encoding="utf-8")
+            today = client.get("/api/scraper/status").get_json()
+            usage.write_text(json.dumps({"date": "2000-01-01", "profiles": 9}), encoding="utf-8")
+            stale = client.get("/api/scraper/status").get_json()
+        self.assertEqual(today["profiles_used_today"], 3)
+        self.assertIsNone(today["daily_limit"])
+        self.assertFalse(today["verification_pending"])
+        self.assertEqual(stale["profiles_used_today"], 0)
 
 
 if __name__ == "__main__":

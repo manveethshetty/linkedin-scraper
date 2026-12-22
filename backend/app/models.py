@@ -75,6 +75,38 @@ class Search(db.Model):
         db.DateTime(timezone=True), nullable=False, default=utc_now
     )
     last_run_at = db.Column(db.DateTime(timezone=True))
+    # LinkedIn job titles this search looks for: the role first, then the
+    # related titles the recruiter ticked. Null on searches from before the
+    # Role Master (migration 008), which searched the role alone.
+    search_titles = db.Column(db.JSON)
+
+
+class Role(db.Model):
+    """A role in the Role Master: the name recruiters pick, its department,
+    and the related LinkedIn job titles they can tick to search too."""
+
+    __tablename__ = "roles"
+
+    id = db.Column(db.String(36), primary_key=True, default=lambda: str(uuid4()))
+    # Stable key of a role that came from data/role_catalog.json; null for
+    # roles added in the app. Seeding adds catalog keys not yet present.
+    catalog_key = db.Column(db.String(80), unique=True)
+    name = db.Column(db.String(100), nullable=False)
+    # Case-folded, collapsed name, so "java  developer" is "Java Developer".
+    name_key = db.Column(db.String(100), nullable=False, unique=True)
+    department = db.Column(db.String(60), nullable=False)
+    titles = db.Column(db.JSON, nullable=False, default=list)
+    # Words that help the role picker find the role; never sent to LinkedIn.
+    keywords = db.Column(db.JSON, nullable=False, default=list)
+    # Catalog keys of related roles, offered as extra titles to tick.
+    related = db.Column(db.JSON, nullable=False, default=list)
+    archived_at = db.Column(db.DateTime(timezone=True))
+    created_at = db.Column(
+        db.DateTime(timezone=True), nullable=False, default=utc_now
+    )
+    updated_at = db.Column(
+        db.DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )
 
 
 class RoleScore(db.Model):
@@ -195,8 +227,12 @@ class SearchRun(db.Model):
         nullable=False,
         index=True,
     )
-    # queued | running | completed | failed | verification_required
+    # queued | running | completed | failed (verification_required only
+    # appears on runs of the removed Playwright scraper)
     status = db.Column(db.String(30), nullable=False, default="queued")
+    # New profiles this run may fetch, as entered on the search form. Null on
+    # runs from before it was asked for (migration 007).
+    profiles_to_fetch = db.Column(db.Integer)
     message = db.Column(db.Text)
     candidate_count = db.Column(db.Integer)
     created_at = db.Column(

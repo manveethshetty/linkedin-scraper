@@ -1,242 +1,292 @@
+import { useEffect, useRef, useState } from 'react';
+import { AlertIcon, CheckIcon, useNow } from './components.jsx';
 import {
-  AlertIcon,
-  CheckCircleIcon,
-  CheckIcon,
-  LayersIcon,
-  RadarIcon,
-  SparklesIcon,
-  TargetIcon,
-  useNow,
-} from './components.jsx';
-import { ACTIVE_STATUSES, formatDuration, plural, secondsBetween } from './format.js';
+  ACTIVE_STATUSES, formatDuration, initials, locationLabel, plural, secondsBetween,
+} from './format.js';
 
 const STAGES = [
-  { key: 'search', title: 'Discover', detail: 'Searching LinkedIn', icon: RadarIcon },
-  { key: 'fetch', title: 'Fetch profiles', detail: 'Reading full profiles', icon: LayersIcon },
-  { key: 'assess', title: 'AI assessment', detail: 'Gemini scoring', icon: SparklesIcon },
-  { key: 'done', title: 'Results ready', detail: 'Ranked by fit', icon: TargetIcon },
+  { key: 'search', title: 'Find people' },
+  { key: 'fetch', title: 'Fetch profiles' },
+  { key: 'assess', title: 'Assess fit' },
+  { key: 'done', title: 'Results ready' },
 ];
 const ORDER = STAGES.map((stage) => stage.key);
 
 const HEADLINES = {
   queued: 'Waiting for the previous search to finish',
-  search: 'Discovering candidates on LinkedIn',
+  search: 'Finding people on LinkedIn',
   fetch: 'Fetching full profiles',
-  assess: 'Gemini is assessing candidates',
+  assess: 'Assessing candidates for the role',
 };
 
-function stageCount(stage, progress) {
-  if (progress?.stage !== stage.key) return null;
-  const { done, total } = progress;
-  if (stage.key === 'search') return done ? plural(done, 'page') + ' read' : 'Starting…';
-  if (Number.isInteger(total) && total > 0) return `${done ?? 0} of ${total}`;
-  if (stage.key === 'assess' && total === 0) return 'Nothing new to score';
-  return 'In progress…';
+const RING_RADIUS = 62;
+const RING_LENGTH = 2 * Math.PI * RING_RADIUS;
+const FEED_SIZE = 4;
+
+function ago(at, now) {
+  const seconds = Math.max(0, Math.round((now - at) / 1000));
+  if (seconds < 10) return 'just now';
+  if (seconds < 60) return `${seconds}s ago`;
+  return `${Math.round(seconds / 60)}m ago`;
 }
 
-function ProgressRing({ percent, indeterminate }) {
-  const size = 132;
-  const stroke = 10;
-  const radius = (size - stroke) / 2;
-  const circumference = 2 * Math.PI * radius;
-  return (
-    <div
-      className={`tracker-ring${indeterminate ? ' is-indeterminate' : ''}`}
-      role="progressbar"
-      aria-label="Search progress"
-      aria-valuemin={0}
-      aria-valuemax={100}
-      aria-valuenow={indeterminate ? undefined : percent}
-    >
-      <svg viewBox={`0 0 ${size} ${size}`} width={size} height={size} aria-hidden="true">
-        <defs>
-          <linearGradient id="tracker-gradient" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0" stopColor="#4f46e5" />
-            <stop offset=".55" stopColor="#7c3aed" />
-            <stop offset="1" stopColor="#06b6d4" />
-          </linearGradient>
-        </defs>
-        <circle className="tracker-ring-track" cx={size / 2} cy={size / 2} r={radius} strokeWidth={stroke} />
-        <circle
-          className="tracker-ring-arc"
-          cx={size / 2}
-          cy={size / 2}
-          r={radius}
-          strokeWidth={stroke}
-          strokeDasharray={circumference}
-          strokeDashoffset={circumference * (1 - (percent ?? 0) / 100)}
-        />
-      </svg>
-      <span className="tracker-ring-label">
-        <strong>{percent ?? 0}<small>%</small></strong>
-        <span>complete</span>
-      </span>
-    </div>
-  );
-}
-
-function LiveStats({ stats, progress, elapsed }) {
-  const items = [];
-  if (stats.source) items.push(['Source', stats.source]);
-  if (stats.people_seen != null) items.push(['People found', stats.people_seen]);
-  if (stats.already_stored) items.push(['Already on file', stats.already_stored]);
-  if (stats.new_people != null) items.push(['New to fetch', stats.new_people]);
-  if (progress.stage === 'assess' && Number.isInteger(progress.total)) {
-    items.push(['Assessed', `${progress.done ?? 0} / ${progress.total}`]);
+/** The count under a step, from the run's stats so it survives a reload. */
+function stepCount(key, state, progress, stats) {
+  if (key === 'search') {
+    if (stats.people_seen != null) return `${stats.people_seen} found`;
+    return state === 'active' && progress.done ? plural(progress.done, 'page') + ' read' : '';
   }
-  items.push(['Elapsed', formatDuration(elapsed) || '0s']);
+  if (key === 'fetch') {
+    if (stats.profiles_fetched != null) return `${stats.profiles_fetched} fetched`;
+    if (stats.new_people != null) return `${stats.new_people} to fetch`;
+    return '';
+  }
+  if (key === 'assess') {
+    if (state === 'active' && Number.isInteger(progress.total)) {
+      return progress.total ? `${progress.done ?? 0} of ${progress.total}` : 'Nothing new';
+    }
+    return stats.assessed != null && state === 'done' ? `${stats.assessed} assessed` : '';
+  }
+  return '';
+}
+
+/**
+ * What the page remembers between polls: recent log lines, the last few
+ * people read, and how fast assessments are finishing (for time left).
+ */
+function useRunMemory(run, stage) {
+  const [feed, setFeed] = useState([]);
+  const [names, setNames] = useState([]);
+  const pace = useRef(null);
+  const message = run?.message;
+  const currentName = run?.progress?.stats?.current_name;
+  const done = run?.progress?.done;
+
+  useEffect(() => {
+    if (!message) return;
+    setFeed((items) => (items[0]?.text === message
+      ? items
+      : [{ text: message, stage, at: Date.now() }, ...items].slice(0, FEED_SIZE)));
+  }, [message, stage]);
+
+  useEffect(() => {
+    if (!currentName) return;
+    setNames((items) => (items[0] === currentName
+      ? items
+      : [currentName, ...items.filter((name) => name !== currentName)].slice(0, 3)));
+  }, [currentName]);
+
+  useEffect(() => {
+    if (stage !== 'assess' || !Number.isInteger(done)) {
+      pace.current = null;
+    } else if (!pace.current) {
+      pace.current = { at: Date.now(), done };
+    }
+  }, [stage, done]);
+
+  return { feed, names, pace: pace.current };
+}
+
+function timeLeft(stage, progress, pace, now) {
+  if (stage !== 'assess' || !pace || !Number.isInteger(progress.total)) return '';
+  const finished = (progress.done ?? 0) - pace.done;
+  if (finished < 3) return '';
+  const perSecond = finished / Math.max(1, (now - pace.at) / 1000);
+  const seconds = (progress.total - (progress.done ?? 0)) / perSecond;
+  if (seconds < 60) return 'under a minute left';
+  return `about ${Math.ceil(seconds / 60)} min left`;
+}
+
+function Tiles({ items }) {
   return (
-    <dl className="tracker-stats">
-      {items.map(([label, value]) => (
-        <div key={label}>
+    <dl className="run-tiles">
+      {items.map(({ label, value, of, tone }) => (
+        <div key={label} className={`run-tile tone-${tone}`}>
           <dt>{label}</dt>
-          <dd>{value}</dd>
+          <dd>
+            {value}
+            {of != null && <span className="run-tile-of"> / {of}</span>}
+          </dd>
         </div>
       ))}
     </dl>
   );
 }
 
+function Meter({ percent, caption, names }) {
+  const bubbles = [0, 1, 2].map((index) => names[index]);
+  return (
+    <div
+      className="run-meter"
+      role="progressbar"
+      aria-label="Search progress"
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={percent}
+      aria-valuetext={caption ? `${percent}%, ${caption}` : `${percent}%`}
+    >
+      <span className="run-radar" aria-hidden="true" />
+      <span className="run-radar run-radar-late" aria-hidden="true" />
+      {bubbles.map((name, index) => (
+        <span key={index} className={`run-bubble run-bubble-${index + 1}`} aria-hidden="true">
+          {name ? initials(name) : ''}
+        </span>
+      ))}
+      <svg viewBox="0 0 150 150" aria-hidden="true">
+        <circle className="run-ring-track" cx="75" cy="75" r={RING_RADIUS} />
+        <circle
+          className="run-ring-fill"
+          cx="75"
+          cy="75"
+          r={RING_RADIUS}
+          strokeDasharray={RING_LENGTH}
+          strokeDashoffset={RING_LENGTH * (1 - Math.min(100, Math.max(0, percent)) / 100)}
+          transform="rotate(-90 75 75)"
+        />
+      </svg>
+      <div className="run-meter-text" aria-hidden="true">
+        <b>{percent}%</b>
+        {caption && <span>{caption}</span>}
+      </div>
+    </div>
+  );
+}
+
+function criteriaLine(criteria, run) {
+  return [
+    criteria?.technical_role,
+    criteria?.work_location && locationLabel(criteria.work_location),
+    run.profiles_to_fetch && plural(run.profiles_to_fetch, 'profile'),
+  ].filter(Boolean).join(' · ');
+}
+
 /** Live view of a queued or running search; a summary once it completes. */
-export default function RunTracker({ run }) {
+export default function RunTracker({ run, criteria }) {
   const active = run && ACTIVE_STATUSES.includes(run.status);
   const now = useNow(active);
-  if (!run) return null;
+  const progress = run?.progress || { stage: run?.status === 'queued' ? 'queued' : 'search', stats: {} };
+  const stats = progress.stats || {};
+  const stage = run?.status === 'queued' ? 'queued' : progress.stage || 'search';
+  const memory = useRunMemory(run, stage);
 
-  if (run.status === 'completed') return <RunSummary run={run} />;
+  if (!run) return null;
+  if (run.status === 'completed') return <RunSummary run={run} criteria={criteria} />;
   if (!active) return null;
 
-  const progress = run.progress || { stage: run.status === 'queued' ? 'queued' : 'search', stats: {} };
-  const stats = progress.stats || {};
-  const stage = run.status === 'queued' ? 'queued' : progress.stage || 'search';
   const currentIndex = Math.max(0, ORDER.indexOf(stage));
   const elapsed = secondsBetween(run.started_at, null, now);
-  const indeterminate = stage === 'fetch' && !Number.isInteger(progress.total);
   const percent = run.status === 'queued' ? 0 : progress.percent ?? 2;
+  const left = timeLeft(stage, progress, memory.pace, now);
+  const activity = stage === 'assess' && stats.current_name
+    ? `Reading ${stats.current_name}'s profile`
+    : run.message || 'Getting started';
+
+  const tiles = [];
+  if (run.profiles_to_fetch) tiles.push({ label: 'Requested', value: run.profiles_to_fetch, tone: 'purple' });
+  if (stats.people_seen != null) tiles.push({ label: 'People found', value: stats.people_seen, tone: 'blue' });
+  if (stats.already_stored) tiles.push({ label: 'Already on file', value: stats.already_stored, tone: 'gray' });
+  if (stage === 'assess' && Number.isInteger(progress.total)) {
+    tiles.push({ label: 'Assessed', value: progress.done ?? 0, of: progress.total, tone: 'teal' });
+  } else if (stats.new_people != null) {
+    tiles.push({ label: 'New to fetch', value: stats.new_people, tone: 'teal' });
+  }
+  tiles.push({ label: 'Elapsed', value: formatDuration(elapsed) || '0s', tone: 'amber' });
 
   return (
-    <section className="tracker" aria-labelledby="tracker-title">
-      <div className="tracker-aurora" aria-hidden="true" />
-      <div className="tracker-main">
-        <ProgressRing percent={percent} indeterminate={indeterminate} />
-        <div className="tracker-copy">
-          <p className="eyebrow eyebrow-on-dark">
-            <span className="live-dot" aria-hidden="true" /> Live · updates by itself
-          </p>
-          <h2 id="tracker-title">{HEADLINES[stage] || 'Search in progress'}</h2>
-          <p className="tracker-activity" role="status" aria-live="polite" aria-atomic="true">
-            {stage === 'assess' && stats.current_name ? (
-              <>
-                Reading <strong>{stats.current_name}</strong>&apos;s profile
-                <span className="typing" aria-hidden="true"><i /><i /><i /></span>
-              </>
-            ) : (
-              run.message || 'Getting started…'
-            )}
-          </p>
-          <LiveStats stats={stats} progress={progress} elapsed={elapsed} />
+    <section className="run-card" aria-labelledby="tracker-title">
+      <div className="run-hero">
+        <div className="run-hero-top">
+          <div className="run-hero-text">
+            <p className="run-kicker">{criteriaLine(criteria, run)}</p>
+            <h2 className="run-headline" id="tracker-title">{HEADLINES[stage] || 'Search in progress'}</h2>
+            <p className="run-activity" role="status" aria-live="polite" aria-atomic="true">
+              <span className="run-live" aria-hidden="true" />
+              {activity}
+            </p>
+            <p className="run-note">You can leave this page. The search keeps running.</p>
+          </div>
+          <Meter percent={percent} caption={left} names={memory.names} />
         </div>
-      </div>
-
-      <ol className="stepper-track" aria-label="Search stages">
-        {STAGES.map((item, index) => {
-          const state = run.status === 'queued' ? 'pending'
-            : index < currentIndex ? 'done' : index === currentIndex ? 'active' : 'pending';
-          const StepIcon = item.icon;
-          const count = state === 'active' ? stageCount(item, progress) : null;
-          const fraction = state === 'active' && Number.isInteger(progress.total) && progress.total > 0
-            ? (progress.done ?? 0) / progress.total : null;
-          return (
-            <li key={item.key} className={`step step-${state}`} aria-current={state === 'active' ? 'step' : undefined}>
-              <span className="step-icon" aria-hidden="true">
-                {state === 'done' ? <CheckIcon /> : <StepIcon />}
-              </span>
-              <span className="step-text">
-                <strong>{item.title}</strong>
-                <span>{count || (state === 'done' ? 'Done' : item.detail)}</span>
-              </span>
-              {state === 'active' && (
-                <span className={`step-bar${fraction == null ? ' is-indeterminate' : ''}`} aria-hidden="true">
-                  <span style={{ '--fill': `${Math.round((fraction ?? 0.35) * 100)}%` }} />
+        <ol className="run-steps" aria-label="Search stages">
+          <li className="run-steps-line" aria-hidden="true">
+            <span style={{ width: `${(Math.min(currentIndex, 3) / 3) * 100}%` }} />
+          </li>
+          {STAGES.map((item, index) => {
+            const state = run.status === 'queued' ? 'pending'
+              : index < currentIndex ? 'done' : index === currentIndex ? 'active' : 'pending';
+            const count = stepCount(item.key, state, progress, stats);
+            return (
+              <li key={item.key} className={`run-step is-${state}`} aria-current={state === 'active' ? 'step' : undefined}>
+                <span className="run-step-mark" aria-hidden="true">
+                  {state === 'done' ? <CheckIcon className="icon icon-xs" /> : index + 1}
                 </span>
-              )}
-              <span className="visually-hidden">
-                {state === 'done' ? ' (finished)' : state === 'active' ? ' (in progress)' : ' (not started)'}
-              </span>
-            </li>
-          );
-        })}
-      </ol>
+                <span className="run-step-title">{item.title}</span>
+                <span className="run-step-count">{count || '\u00a0'}</span>
+                <span className="visually-hidden">
+                  {state === 'done' ? ' (finished)' : state === 'active' ? ' (in progress)' : ' (not started)'}
+                </span>
+              </li>
+            );
+          })}
+        </ol>
+      </div>
+      <div className="run-body">
+        <Tiles items={tiles} />
+        {memory.feed.length > 0 && (
+          <ul className="run-feed" aria-label="Recent activity">
+            {memory.feed.map((item) => (
+              <li key={`${item.at}-${item.text}`}>
+                <span className="run-feed-time">{ago(item.at, now)}</span>
+                <span className={`run-feed-dot${item.stage === stage ? ' is-current' : ''}`} aria-hidden="true" />
+                <span>{item.text}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
     </section>
   );
 }
 
-function RunSummary({ run }) {
+function RunSummary({ run, criteria }) {
   const stats = run.progress?.stats || {};
   const duration = secondsBetween(run.started_at, run.finished_at);
   // Only shown right after a run in this backend session, while its numbers are known.
   if (!Object.keys(stats).length || duration == null) return null;
   const finishedRecently = Date.now() - new Date(run.finished_at).getTime() < 30 * 60 * 1000;
   if (!finishedRecently) return null;
-  const parts = [];
-  if (stats.profiles_fetched != null) parts.push(plural(stats.profiles_fetched, 'new profile'));
-  if (stats.already_stored) parts.push(`${stats.already_stored} already on file`);
-  if (stats.assessed != null) parts.push(`${stats.assessed} assessed by Gemini`);
-  if (stats.screened_out) parts.push(`${stats.screened_out} unrelated on file skipped`);
-  if (stats.daily_limit_reached) parts.push('daily profile limit reached');
+  const tiles = [];
+  if (stats.profiles_fetched != null) {
+    tiles.push({ label: 'New profiles', value: stats.profiles_fetched, of: run.profiles_to_fetch, tone: 'blue' });
+  }
+  if (stats.assessed != null) tiles.push({ label: 'Assessed', value: stats.assessed, tone: 'teal' });
+  if (stats.already_stored) tiles.push({ label: 'Already on file', value: stats.already_stored, tone: 'gray' });
+  if (stats.screened_out) tiles.push({ label: 'Unrelated skipped', value: stats.screened_out, tone: 'amber' });
   return (
-    <div className="run-summary" role="status">
-      <CheckCircleIcon className="icon run-summary-icon" />
-      <p>
-        <strong>Search complete in {formatDuration(duration)}</strong>
-        {parts.length > 0 && <span> · {parts.join(' · ')}</span>}
-        {stats.source && <span className="run-summary-source"> · via {stats.source}</span>}
-      </p>
-    </div>
+    <section className="run-card" role="status" aria-label="Search complete">
+      <div className="run-hero run-hero-done">
+        <span className="run-done-mark" aria-hidden="true"><CheckIcon className="icon" /></span>
+        <div>
+          <p className="run-kicker">{criteriaLine(criteria, run)}</p>
+          <p className="run-headline">Search complete in {formatDuration(duration)}</p>
+          <p className="run-note">The ranked list is below.</p>
+        </div>
+      </div>
+      {tiles.length > 0 && <div className="run-body"><Tiles items={tiles} /></div>}
+    </section>
   );
 }
 
 export function RunProblem({ run }) {
-  if (!run) return null;
-  if (run.waiting_for === 'captcha') {
-    return (
-      <div className="notice notice-warning" role="alert">
-        <AlertIcon className="icon notice-icon" />
-        <div>
-          <h2>LinkedIn wants a CAPTCHA solved</h2>
-          <p>
-            The legacy scraper&apos;s browser window on the TalentScout computer is showing LinkedIn&apos;s
-            check. Solve it there and the search carries on. If nobody does within{' '}
-            {run.captcha_wait_minutes ?? 5} minutes, the run stops.
-          </p>
-        </div>
+  if (!run || run.status !== 'failed') return null;
+  return (
+    <div className="notice notice-error" role="alert">
+      <AlertIcon className="icon" />
+      <div>
+        <p className="notice-title">The last run did not finish</p>
+        <p className="notice-detail">{run.message || 'Unknown error.'}</p>
+        <p>Everyone saved before it stopped is kept. Run the search again to continue.</p>
       </div>
-    );
-  }
-  if (run.status === 'verification_required') {
-    return (
-      <div className="notice notice-warning" role="alert">
-        <AlertIcon className="icon notice-icon" />
-        <div>
-          <h2>LinkedIn needs manual verification</h2>
-          <p>{run.message}</p>
-          <p>Scheduled daily searches are paused until a search is started from here again.</p>
-        </div>
-      </div>
-    );
-  }
-  if (run.status === 'failed') {
-    return (
-      <div className="notice notice-error" role="alert">
-        <AlertIcon className="icon notice-icon" />
-        <div>
-          <h2>The last run did not finish</h2>
-          <p className="notice-detail">{run.message || 'Unknown error.'}</p>
-          <p>Everyone saved before it stopped is kept. Run the search again to continue.</p>
-        </div>
-      </div>
-    );
-  }
-  return null;
+    </div>
+  );
 }
-

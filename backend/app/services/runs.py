@@ -1,10 +1,9 @@
 """Background execution of saved searches.
 
-Searches can take minutes (API sources) or well over 30 minutes (the paced
-Playwright scraper), so HTTP requests only queue a SearchRun and return. One
-worker thread runs the queue in order, so this process never drives two
-browsers or two paid API runs at once (search.py also holds a machine-wide
-lock).
+Searches take minutes (paid API runs, then one Gemini assessment per
+person), so HTTP requests only queue a SearchRun and return. One worker
+thread runs the queue in order, so this process never starts two paid API
+runs at once.
 """
 
 import logging
@@ -14,12 +13,7 @@ from datetime import datetime, timezone
 
 from ..extensions import db
 from ..models import SearchRun
-from .candidate_source import (
-    CandidateSourceError,
-    VerificationRequiredError,
-    candidate_source_name,
-    uses_linkedin_account,
-)
+from .candidate_source import CandidateSourceError, candidate_source_name
 from .gemini import GeminiServiceError
 from .search import CandidateDataError, execute_saved_search
 
@@ -42,29 +36,8 @@ STAGES = (
     ("assess", 45, 99),  # Gemini assessing each candidate for the role
 )
 
-# Copies of login.CAPTCHA_WAITING_MESSAGE and login.CAPTCHA_WAIT_MINUTES (the
-# scraper is not importable from here); a test keeps them the same.
-CAPTCHA_WAITING_MESSAGE = (
-    "LinkedIn CAPTCHA: waiting for someone to solve it in the scraper's browser window."
-)
-CAPTCHA_WAIT_MINUTES = 5
-
-SKIPPED_FOR_VERIFICATION = (
-    "Skipped: LinkedIn verification is required before more searches can run."
-)
-
-
 def _now():
     return datetime.now(timezone.utc)
-
-
-def _waiting_for(run):
-    """"captcha" while the scraper waits for a person to solve one."""
-    if run.status == "running" and (run.message or "").strip().startswith(
-        CAPTCHA_WAITING_MESSAGE
-    ):
-        return "captcha"
-    return None
 
 
 def _stage_fraction(entry):
@@ -113,8 +86,11 @@ def serialize_run(run):
         "created_at": run.created_at.isoformat() if run.created_at else None,
         "started_at": run.started_at.isoformat() if run.started_at else None,
         "finished_at": run.finished_at.isoformat() if run.finished_at else None,
-        "waiting_for": _waiting_for(run),
-        "captcha_wait_minutes": CAPTCHA_WAIT_MINUTES,
+        "profiles_to_fetch": run.profiles_to_fetch,
+        # Kept for API compatibility; only the removed Playwright scraper
+        # ever waited for a CAPTCHA.
+        "waiting_for": None,
+        "captcha_wait_minutes": None,
         "progress": run_progress(run),
     }
 
@@ -138,29 +114,19 @@ def active_run(search_id):
     )
 
 
-def verification_pending():
-    """True while the most recent finished run stopped for LinkedIn verification.
+def enqueue_search_run(app, search, profiles_to_fetch):
+    """Queue a run for the search, or return the one already queued or running.
 
-    Only the Playwright scraper logs in to LinkedIn; with an API source an
-    old verification stop no longer blocks anything.
+    profiles_to_fetch is how many new profiles the run may fetch, as the
+    person starting it asked.
     """
-    if not uses_linkedin_account():
-        return False
-    last_finished = (
-        SearchRun.query.filter(~SearchRun.status.in_(SearchRun.ACTIVE_STATUSES))
-        .order_by(SearchRun.finished_at.desc(), SearchRun.created_at.desc())
-        .first()
-    )
-    return last_finished is not None and last_finished.status == "verification_required"
-
-
-def enqueue_search_run(app, search):
-    """Queue a run for the search, or return the one already queued or running."""
     existing = active_run(search.id)
     if existing is not None:
         return existing, False
 
-    run = SearchRun(search_id=search.id, status="queued")
+    run = SearchRun(
+        search_id=search.id, status="queued", profiles_to_fetch=profiles_to_fetch
+    )
     db.session.add(run)
     db.session.commit()
 
@@ -235,7 +201,7 @@ def _starting_message():
     return {
         "apify": "Starting the candidate search (Apify)",
         "linkedin_master": "Starting the candidate search (LinkedIn Master API)",
-    }.get(name, "Starting the LinkedIn scraper")
+    }.get(name, "Starting the candidate search")
 
 
 def process_run(app, run_id):
@@ -255,13 +221,11 @@ def process_run(app, run_id):
             results = execute_saved_search(
                 run.search,
                 on_progress=lambda text=None, **details: _set_message(run_id, text, **details),
+                profiles_to_fetch=run.profiles_to_fetch,
             )
             status = "completed"
             candidate_count = len(results)
             message = f"Finished with {candidate_count} candidates."
-        except VerificationRequiredError as error:
-            db.session.rollback()
-            status, message = "verification_required", str(error)
         except (CandidateSourceError, GeminiServiceError, CandidateDataError) as error:
             db.session.rollback()
             message = str(error)
@@ -275,12 +239,5 @@ def process_run(app, run_id):
         run.message = message
         run.candidate_count = candidate_count
         run.finished_at = _now()
-        if status == "verification_required":
-            # Stop everything still waiting: more LinkedIn activity on a
-            # challenged account makes things worse.
-            for waiting in SearchRun.query.filter_by(status="queued").all():
-                waiting.status = "failed"
-                waiting.message = SKIPPED_FOR_VERIFICATION
-                waiting.finished_at = _now()
         db.session.commit()
         db.session.remove()

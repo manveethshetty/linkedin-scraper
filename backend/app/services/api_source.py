@@ -13,14 +13,18 @@ or blocked has their profile fetched:
    they are scored for this role), blocked people are dropped, and only new
    people go to ``harvestapi/linkedin-profile-scraper`` ($0.004 each).
 
-State lives in output/, written atomically like the scraper's:
-- api-daily-usage.json: full profiles fetched today, capped at
-  DAILY_PROFILE_LIMIT and MAX_PROFILES_PER_RUN (scraper_status.py).
+Each run fetches at most the number of new profiles entered on the search
+form (profiles_to_fetch); there is no daily cap. Result pages per city and
+the profile scraper's charge limit scale with that number.
+
+State lives in output/, written atomically:
+- api-daily-usage.json: full profiles fetched today (shown, not a limit).
 - api-search-progress.json: the next result page (Apify) or offset (backup)
-  per source, role and city, so daily runs go deeper; resets at the end of
+  per source, role and city, so later runs go deeper; resets at the end of
   the results. Also caches LinkedIn location ids. No personal data.
 """
 
+import hashlib
 import json
 import os
 import time
@@ -33,6 +37,8 @@ APIFY_BASE = "https://api.apify.com/v2"
 SEARCH_ACTOR = "harvestapi~linkedin-profile-search"
 PROFILE_ACTOR = "harvestapi~linkedin-profile-scraper"
 PROFILE_MODE = "Profile details no email ($4 per 1k)"
+PROFILE_PRICE_USD = 0.004  # per profile in PROFILE_MODE
+CHARGE_HEADROOM = 1.2
 APIFY_PAGE_SIZE = 25
 LINKEDIN_MASTER_PAGE_SIZE = 50
 MAX_RESULT_PAGES = 100  # LinkedIn shows at most 100 pages per search.
@@ -44,20 +50,22 @@ PROGRESS_FILE = "api-search-progress.json"
 # --- settings ----------------------------------------------------------------
 
 
-def _int_env(name, default, minimum, maximum):
-    try:
-        value = int(os.getenv(name, "").strip())
-    except ValueError:
-        return default
-    return max(minimum, min(value, maximum))
+def pages_per_city(share, page_size):
+    """Result pages to read in one city for `share` new people.
+
+    Enough full pages for the share plus one, because some people on them
+    are already stored or blocked. Each Apify page costs $0.10.
+    """
+    return max(1, min(MAX_RESULT_PAGES, -(-share // page_size) + 1))
 
 
-def max_search_pages_per_run():
-    """Search pages one run may read per city (each Apify page costs $0.10)."""
-    return _int_env("MAX_SEARCH_PAGES_PER_RUN", 4, 1, MAX_RESULT_PAGES)
+def profile_charge_limit(count):
+    """maxTotalChargeUsd for fetching `count` profiles, with some headroom."""
+    return round(count * PROFILE_PRICE_USD * CHARGE_HEADROOM, 2)
 
 
 def apify_max_charge_usd():
+    """The lowest charge limit any Apify run gets (APIFY_MAX_CHARGE_USD, $1)."""
     try:
         value = float(os.getenv("APIFY_MAX_CHARGE_USD", "").strip())
     except ValueError:
@@ -126,12 +134,6 @@ def _record_usage(profiles):
     )
 
 
-def profiles_allowed_now():
-    from .scraper_status import DAILY_PROFILE_LIMIT, per_run_limit
-
-    return max(0, min(per_run_limit(), DAILY_PROFILE_LIMIT - profiles_used_today()))
-
-
 class Progress:
     """Where each (source, role, city) search continues next run."""
 
@@ -152,6 +154,33 @@ class Progress:
 
     def commit(self):
         _write_state(PROGRESS_FILE, self.state)
+
+
+def title_set_query(role_query, titles):
+    """The bookmark name of a search's title set. A role searched alone keeps
+    its plain role query (and so the bookmarks it had before titles could be
+    ticked); a role with extra titles gets a short hash of them, so each set
+    of titles walks its own result pages."""
+    extras = sorted({" ".join(t.split()).casefold() for t in (titles or [])[1:]} - {role_query})
+    if not extras:
+        return role_query
+    digest = hashlib.sha256("|".join(extras).encode("utf-8")).hexdigest()[:10]
+    return f"{role_query}+{digest}"
+
+
+def search_titles_of(criteria):
+    titles = criteria.get("search_titles")
+    if isinstance(titles, list) and titles:
+        return [t for t in titles if isinstance(t, str) and t.strip()]
+    return [criteria["technical_role"]]
+
+
+def describe_titles(titles):
+    """'Java Developer' or 'Java Developer + 2 related titles'."""
+    extra = len(titles) - 1
+    if extra <= 0:
+        return titles[0]
+    return f"{titles[0]} + {extra} related title{'s' if extra != 1 else ''}"
 
 
 # --- shared search logic -------------------------------------------------------
@@ -220,13 +249,18 @@ class ApifyClient:
     def headers(self):
         return {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"}
 
-    def run(self, actor, actor_input, on_wait=None):
-        """Start an actor, wait for it, and return its dataset items."""
+    def run(self, actor, actor_input, on_wait=None, max_charge_usd=None):
+        """Start an actor, wait for it, and return its dataset items.
+
+        The run's charge limit is APIFY_MAX_CHARGE_USD, or max_charge_usd
+        when that is higher (a large profile fetch).
+        """
+        charge_limit = max(apify_max_charge_usd(), max_charge_usd or 0)
         started = dp.request_json(
             "POST",
             f"{APIFY_BASE}/acts/{actor}/runs",
             headers=self.headers(),
-            params={"waitForFinish": 60, "maxTotalChargeUsd": apify_max_charge_usd()},
+            params={"waitForFinish": 60, "maxTotalChargeUsd": charge_limit},
             body=actor_input,
             provider="Apify",
         )
@@ -273,10 +307,11 @@ class ApifyClient:
 
 def _search_apify(criteria, allowed, gatherer, progress, on_progress):
     client = ApifyClient()
-    role = criteria["technical_role"]
+    titles = search_titles_of(criteria)
     from .search import normalize_role_query
 
-    role_query = normalize_role_query(role)
+    role_query = title_set_query(normalize_role_query(criteria["technical_role"]), titles)
+    role = describe_titles(titles)
     cities = dp.search_cities(criteria["work_location"])
     share = dp.per_city_limit(allowed, cities)
     first_page_empty = True
@@ -286,7 +321,7 @@ def _search_apify(criteria, allowed, gatherer, progress, on_progress):
         key = Progress.key("apify", role_query, city)
         page = progress.get(key, 1) or 1
         found_here = 0
-        for _ in range(max_search_pages_per_run()):
+        for _ in range(pages_per_city(share, APIFY_PAGE_SIZE)):
             _report(
                 on_progress, f"Searching LinkedIn for {role} in {city} (result page {page})",
                 stage="search", done=pages_read, stats={"source": "Apify"},
@@ -294,7 +329,9 @@ def _search_apify(criteria, allowed, gatherer, progress, on_progress):
             items = client.run(
                 SEARCH_ACTOR,
                 {
-                    "currentJobTitles": [role],
+                    # One combined search: anyone whose current title
+                    # matches any of these, in LinkedIn's order.
+                    "currentJobTitles": titles,
                     "locations": [f"{city}, Karnataka, India"],
                     "profileScraperMode": "Short",
                     "startPage": page,
@@ -353,14 +390,21 @@ def _search_apify(criteria, allowed, gatherer, progress, on_progress):
         PROFILE_ACTOR,
         {"urls": [url for url, _ in requests_by_url.values()], "profileScraperMode": PROFILE_MODE},
         on_wait=lambda: _report(on_progress, fetching),
+        max_charge_usd=profile_charge_limit(len(requests_by_url)),
     )
     records, errors, unusable = [], [], 0
+    answered, notices = 0, []
     for item in profiles:
         # Each result names the URL it was asked for; its own linkedinUrl is
         # the public one, which differs from the member-id URL we sent.
         asked = gatherer.normalize(dp.first(item, "originalQuery.url", "originalQuery.query"))
         if asked not in requests_by_url:
+            # Not one of our people: on the free plan Apify answers with a
+            # single {"error": "Free users are limited to 10 items per run..."}.
+            if item.get("error"):
+                notices.append(str(item["error"]))
             continue
+        answered += 1
         _, hit = requests_by_url.pop(asked)
         if item.get("error") or not item.get("linkedinUrl"):
             errors.append(str(item.get("error") or "no profile returned"))
@@ -384,10 +428,13 @@ def _search_apify(criteria, allowed, gatherer, progress, on_progress):
     if errors and not records:
         # Nothing was charged for these; re-read the page next run.
         raise dp.ProviderError(f"Apify: no profile could be fetched ({errors[0]}).")
-    if not profiles:
-        # A "succeeded" run with no results at all: Apify's free plan does
-        # this when asked for more than 10 profiles in one run.
-        raise dp.ProviderError(apify_empty_run_message(client.last_status_message, len(new)))
+    if not answered:
+        # A "succeeded" run that returned none of the people asked for: Apify's
+        # free plan does this when asked for more than 10 profiles in one run,
+        # with no results or only a notice. Fail the run and keep the
+        # bookmark, so these pages are read again once the plan allows it.
+        reason = client.last_status_message or (notices[0] if notices else "")
+        raise dp.ProviderError(apify_empty_run_message(reason, len(new)))
     if errors:
         _report(on_progress, f"Apify: {len(errors)} profiles could not be fetched")
     progress.commit()
@@ -398,8 +445,8 @@ def apify_empty_run_message(status_message, asked):
     if "limit" in status_message.lower():
         return (
             f"Apify returned no profiles ({status_message}). Its free plan fetches at "
-            f"most 10 profiles per run and {asked} were asked for: set "
-            "MAX_PROFILES_PER_RUN=10 in .env, or upgrade the Apify plan."
+            f"most 10 profiles per run and {asked} were asked for: enter 10 or fewer "
+            "profiles to fetch, or upgrade the Apify plan."
         )
     detail = f" ({status_message})" if status_message else ""
     return f"Apify returned no profiles for {asked} people{detail}."
@@ -434,7 +481,8 @@ def _search_linkedin_master(criteria, allowed, gatherer, progress, on_progress):
     role_query = normalize_role_query(role)
     cities = dp.search_cities(criteria["work_location"])
     share = dp.per_city_limit(allowed, cities)
-    api.budget = 2 * len(cities) * (1 + max_search_pages_per_run()) + 2 * allowed
+    pages = pages_per_city(share, LINKEDIN_MASTER_PAGE_SIZE)
+    api.budget = 2 * len(cities) * (1 + pages) + 2 * allowed
     notes = []
     first_page_empty = True
 
@@ -447,7 +495,7 @@ def _search_linkedin_master(criteria, allowed, gatherer, progress, on_progress):
         key = Progress.key("linkedin_master", role_query, city)
         offset = progress.get(key, 0)
         found_here = 0
-        for _ in range(max_search_pages_per_run()):
+        for _ in range(pages):
             _report(on_progress, f"Searching LinkedIn for {role} in {city} (backup source)",
                     stage="search", done=0, stats={"source": "LinkedIn Master API"})
             payload = api.get(
@@ -497,14 +545,25 @@ LABELS = {"apify": "Apify", "linkedin_master": "LinkedIn Master API"}
 
 
 def search_api_candidates(
-    source, criteria, known_profile_urls, blocked_profile_hashes, on_progress=None
+    source,
+    criteria,
+    known_profile_urls,
+    blocked_profile_hashes,
+    on_progress=None,
+    profiles_to_fetch=None,
 ):
-    """Same contract as search_linkedin_candidates: candidates + known URLs met."""
-    allowed = profiles_allowed_now()
-    if allowed <= 0:
-        _report(on_progress, "Daily profile limit reached; scoring stored candidates only",
-                stage="fetch", done=0, total=0, stats={"daily_limit_reached": True})
-        return {"candidates": [], "known_profile_urls": []}
+    """{"candidates": new people's records, "known_profile_urls": stored people met}.
+
+    Fetches at most profiles_to_fetch new profiles: the number entered on the
+    search form. There is no default and no daily cap.
+    """
+    if isinstance(profiles_to_fetch, bool) or not isinstance(profiles_to_fetch, int) \
+            or profiles_to_fetch < 1:
+        raise dp.ProviderError(
+            "This run has no number of profiles to fetch. Start the search again "
+            "and enter how many profiles to fetch."
+        )
+    allowed = profiles_to_fetch
 
     attempts = [source]
     backup = fallback_source(source)

@@ -1,55 +1,26 @@
-"""Today's profile usage: the scraper's state file, or the API sources'.
+"""Today's profile usage: how many full profiles the API sources fetched.
 
-Only the date and the number of profiles are read; the URLs in the
-scraper's file are never returned.
+There is no daily cap: each search fetches the number of profiles the person
+starting it asked for. The keys of the status response are kept for
+compatibility; daily_limit is null and verification_pending is always false.
 """
 
-import json
-import os
 from datetime import date
 
-from .privacy import OUTPUT_DIR
-
-# Must equal search.DAILY_PROFILE_LIMIT in the root scraper (a test checks it).
-DAILY_PROFILE_LIMIT = 50
-
-
-def per_run_limit():
-    """MAX_PROFILES_PER_RUN as the scraper reads it, capped at the daily limit."""
-    raw = os.getenv("MAX_PROFILES_PER_RUN", "").strip()
-    try:
-        value = int(raw)
-    except ValueError:
-        return DAILY_PROFILE_LIMIT
-    return max(1, min(value, DAILY_PROFILE_LIMIT))
+from .privacy import OUTPUT_DIR  # noqa: F401  (tests redirect it)
 
 
 def profiles_used_today():
-    from .candidate_source import uses_linkedin_account
+    from .api_source import profiles_used_today as api_profiles_used_today
 
-    if not uses_linkedin_account():
-        # API sources count the full profiles they fetched (api_source.py).
-        from .api_source import profiles_used_today as api_profiles_used_today
-
-        return api_profiles_used_today()
-    path = OUTPUT_DIR / "scrape-daily-limit.json"
-    today = date.today().isoformat()
-    try:
-        with path.open(encoding="utf-8") as state_file:
-            saved = json.load(state_file)
-    except (OSError, ValueError):
-        return 0
-    if not isinstance(saved, dict) or saved.get("date") != today:
-        return 0
-    urls = saved.get("visited_urls")
-    return len(urls) if isinstance(urls, list) else 0
+    return api_profiles_used_today()
 
 
-def scraper_status(verification_pending):
+def scraper_status():
     return {
         "date": date.today().isoformat(),
         "profiles_used_today": profiles_used_today(),
-        "daily_limit": DAILY_PROFILE_LIMIT,
-        "per_run_limit": per_run_limit(),
-        "verification_pending": verification_pending,
+        "daily_limit": None,
+        "per_run_limit": None,
+        "verification_pending": False,
     }

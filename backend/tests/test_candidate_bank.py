@@ -191,6 +191,16 @@ class CandidateBankTests(unittest.TestCase):
         asha = next(c for c in shown if c["name"] == "Asha")
         self.assertTrue(asha["rejected"])
         self.assertEqual(asha["rejection_reason"], "Low English")
+        only = self.client.get("/api/candidates?show_rejected=only").get_json()
+        self.assertEqual([c["name"] for c in only["candidates"]], ["Asha"])
+        self.assertEqual(only["total"], 1)
+        self.assertEqual(
+            self.client.get("/api/candidates?show_rejected=yes").status_code, 400)
+        self.client.post("/api/candidates/reject", json={"candidate_ids": [self.ids["ravi"]]})
+        newest_first = self.client.get(
+            "/api/candidates?show_rejected=only&sort=rejected").get_json()["candidates"]
+        self.assertEqual([c["name"] for c in newest_first], ["Ravi", "Asha"])
+        self.client.post("/api/candidates/restore", json={"candidate_ids": [self.ids["ravi"]]})
 
         search_id = Search.query.one().id
         results = self.client.get(f"/api/search/{search_id}/candidates").get_json()
@@ -219,9 +229,10 @@ class CandidateBankTests(unittest.TestCase):
             return_value={"role_match": 80, "strengths": [], "concerns": [],
                           "selection_reason": "", "summary": ""},
         ) as assess:
-            self.client.post("/api/search", json={
+            response = self.client.post("/api/search", json={
                 "technical_role": "Business Analyst", "minimum_experience": 1,
-                "work_location": "Mangaluru"})
+                "work_location": "Mangaluru", "profiles_to_fetch": 5})
+            self.assertEqual(response.get_json()["run"]["status"], "completed")
         # Asha is the only stored person in Mangaluru, and she is rejected.
         screen.assert_not_called()
         assess.assert_not_called()

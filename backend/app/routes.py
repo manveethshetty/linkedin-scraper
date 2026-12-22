@@ -17,14 +17,17 @@ from .services.candidate_bank import (
     restore_candidates,
     tag_candidates,
 )
+from .services.gemini import GeminiServiceError, suggest_titles
 from .services.privacy import remove_candidate_artifacts
-from .services.runs import (
-    active_run,
-    enqueue_search_run,
-    latest_run,
-    serialize_run,
-    verification_pending,
+from .services.role_master import (
+    RoleError,
+    RoleNotFound,
+    create_role,
+    list_roles,
+    set_archived,
+    update_role,
 )
+from .services.runs import active_run, enqueue_search_run, latest_run, serialize_run
 from .services.scraper_status import scraper_status
 from .services.search import (
     get_or_create_search,
@@ -36,9 +39,11 @@ from .services.search import (
     hidden_count,
     min_role_fit,
     rejected_count,
+    score_candidate,
     serialize_candidate,
     serialize_score,
     validate_criteria,
+    validate_profiles_to_fetch,
 )
 
 api = Blueprint("api", __name__, url_prefix="/api")
@@ -60,26 +65,18 @@ def _authorize_internal_request():
 
 @api.post("/search")
 def create_search():
-    return _run_search_request()
-
-
-@api.post("/internal/search")
-def internal_search():
-    authorization_error = _authorize_internal_request()
-    if authorization_error:
-        return authorization_error
-    return _run_search_request()
-
-
-def _run_search_request():
+    payload = request.get_json(silent=True)
     try:
-        criteria = validate_criteria(request.get_json(silent=True))
+        criteria = validate_criteria(payload)
+        profiles_to_fetch = validate_profiles_to_fetch(payload)
     except ValueError as error:
         return _error(str(error), 400)
 
     try:
         search = get_or_create_search(criteria)
-        run, _ = enqueue_search_run(current_app._get_current_object(), search)
+        run, _ = enqueue_search_run(
+            current_app._get_current_object(), search, profiles_to_fetch
+        )
     except Exception:
         db.session.rollback()
         current_app.logger.exception("Could not start the candidate search.")
@@ -135,7 +132,6 @@ def list_searches():
         Search.query.order_by(
             func.coalesce(Search.last_run_at, Search.created_at).desc()
         )
-        .limit(20)
         .all()
     )
     counts = dict(
@@ -200,7 +196,7 @@ def delete_search(search_id):
 
 @api.get("/scraper/status")
 def get_scraper_status():
-    return jsonify(scraper_status(verification_pending()))
+    return jsonify(scraper_status())
 
 
 def _search_for_role(role_query):
@@ -213,6 +209,33 @@ def _search_for_role(role_query):
         if normalize_role_query(search.technical_role) == role_query
     ]
     return matches[0] if matches else None
+
+
+def _scored_roles(candidate, scores):
+    """Every role the person is scored for, with the overall match for that
+    role's latest saved search (None when the role has no saved search)."""
+    person = serialize_candidate(candidate)
+    roles = []
+    for score in scores:
+        search = _search_for_role(score.role_query)
+        criteria = search_criteria(search) if search is not None else None
+        overall = (
+            score_candidate(person, criteria, {"role_match": score.ai_score})
+            if criteria is not None
+            else None
+        )
+        roles.append(
+            {
+                "role_query": score.role_query,
+                "ai_score": score.ai_score,
+                "final_score": overall["final_score"] if overall else None,
+                "recommendation": overall["recommendation"] if overall else None,
+                "search_id": search.id if search is not None else None,
+                "search_criteria": criteria,
+                "assessed_at": score.assessed_at.isoformat(),
+            }
+        )
+    return roles
 
 
 def _search_id_for_role(role_query):
@@ -270,6 +293,67 @@ def remove_tag(tag_id):
     return jsonify({"deleted": True, "tag_id": tag_id})
 
 
+# --- Role Master -----------------------------------------------------------------
+# Anyone using the app can edit roles for now. When logins arrive, an admin
+# check belongs on the write routes below (create, update, archive, restore).
+
+
+@api.get("/roles")
+def get_roles():
+    return jsonify(list_roles(request.args.get("include_archived") == "1"))
+
+
+@api.post("/roles")
+def post_role():
+    try:
+        return jsonify(create_role(request.get_json(silent=True))), 201
+    except RoleError as error:
+        db.session.rollback()
+        return _error(str(error), 400)
+
+
+@api.patch("/roles/<role_id>")
+def patch_role(role_id):
+    try:
+        return jsonify(update_role(role_id, request.get_json(silent=True)))
+    except RoleNotFound as error:
+        return _error(str(error), 404)
+    except RoleError as error:
+        db.session.rollback()
+        return _error(str(error), 400)
+
+
+@api.post("/roles/<role_id>/archive")
+def archive_role(role_id):
+    return _role_archive(role_id, True)
+
+
+@api.post("/roles/<role_id>/restore")
+def restore_role(role_id):
+    return _role_archive(role_id, False)
+
+
+def _role_archive(role_id, archived):
+    try:
+        return jsonify(set_archived(role_id, archived))
+    except RoleNotFound as error:
+        return _error(str(error), 404)
+
+
+@api.post("/roles/suggest")
+def suggest_role_titles():
+    payload = request.get_json(silent=True)
+    name = payload.get("name") if isinstance(payload, dict) else None
+    if not isinstance(name, str) or not name.strip():
+        return _error("Enter a role first.", 400)
+    if len(name.strip()) > 100:
+        return _error("Role names must be at most 100 characters.", 400)
+    try:
+        return jsonify({"name": " ".join(name.split()), "titles": suggest_titles(name)})
+    except GeminiServiceError as error:
+        return _error(str(error), 502)
+
+
 @api.post("/tags/<tag_id>/candidates")
 def add_tag_to_candidates(tag_id):
     return _tag_change(tag_id, add=True)
@@ -296,19 +380,30 @@ def get_candidate(candidate_id):
     if candidate is None:
         return _error("Candidate not found.", 404)
 
+    # Highest role fit first (the number the Candidates list shows), newest
+    # first among equals.
     scores = sorted(
-        candidate.role_scores, key=lambda score: score.assessed_at, reverse=True
+        candidate.role_scores,
+        key=lambda score: (score.ai_score, score.assessed_at),
+        reverse=True,
     )
-    # Show the score for the search the recruiter came from; otherwise the
-    # most recent assessment.
+    # Which role to show: the search the recruiter came from, a role they
+    # picked on the profile, or else the best role fit.
     search = None
     shown = None
     search_id = request.args.get("search_id")
+    role = request.args.get("role")
     if search_id:
         search = db.session.get(Search, search_id)
         if search is not None:
             role_query = normalize_role_query(search.technical_role)
             shown = next((s for s in scores if s.role_query == role_query), None)
+    elif role:
+        role_query = normalize_role_query(role)
+        shown = next((s for s in scores if s.role_query == role_query), None)
+        if shown is None:
+            return _error("This candidate has no assessment for that role.", 404)
+        search = _search_for_role(role_query)
     if shown is None and scores:
         shown = scores[0]
         search = _search_for_role(shown.role_query)
@@ -339,6 +434,7 @@ def get_candidate(candidate_id):
                 "search_criteria": None,
             }
         )
+    details["scored_roles"] = _scored_roles(candidate, scores)
     details["other_roles"] = [
         {
             "role_query": score.role_query,
@@ -352,34 +448,6 @@ def get_candidate(candidate_id):
     ]
 
     return jsonify({"candidate": details})
-
-
-@api.post("/internal/daily-search")
-def daily_search():
-    authorization_error = _authorize_internal_request()
-    if authorization_error:
-        return authorization_error
-
-    if verification_pending():
-        # Unattended runs wait until a person has cleared the LinkedIn check
-        # and started a search from the frontend.
-        return _error(
-            "LinkedIn verification is required. Complete it, then start a search "
-            "from the frontend; daily searches resume after that.",
-            409,
-        )
-
-    app = current_app._get_current_object()
-    queued, already_active = [], []
-    for search in Search.query.order_by(Search.created_at.asc()).all():
-        run, created = enqueue_search_run(app, search)
-        entry = {"search_id": search.id, "run": serialize_run(run)}
-        (queued if created else already_active).append(entry)
-
-    return (
-        jsonify({"queued": queued, "already_active": already_active}),
-        202,
-    )
 
 
 @api.delete("/internal/candidates/<candidate_id>")
