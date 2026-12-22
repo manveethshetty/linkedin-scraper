@@ -58,8 +58,11 @@ The results page shows the run live: a percentage, the current stage, counts, an
 | `backend/migrations/` | SQL to apply by hand, in order, to an existing database |
 | `frontend/` | React 19 + Vite app (search, history, live run tracker, results, Candidates, profiles) |
 | `output/` | Run state and CSV backups (git-ignored) |
+| `deploy/` | Production setup for an Ubuntu VPS: gunicorn, nginx, Cloudflare Tunnel, backups |
 
 ## Setup
+
+This is the local setup on Windows. For a server, see [deploy/README.md](deploy/README.md).
 
 1. Install the dependencies:
 
