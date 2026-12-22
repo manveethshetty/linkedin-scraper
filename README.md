@@ -86,6 +86,15 @@ This is the local setup on Windows. For a server, see [deploy/README.md](deploy/
    cd frontend; npm run dev           # app on http://localhost:5173
    ```
 
+## Deploying to a server
+
+TalentScout runs on a single Ubuntu VPS: nginx serves the built app, gunicorn runs the API, PostgreSQL lives on the same server, and Cloudflare Zero Trust controls who can open it. [deploy/README.md](deploy/README.md) is the complete guide. It covers:
+- the one-command installer;
+- setting up the database by hand, backups and restore;
+- every `.env` setting;
+- the Cloudflare steps for DevOps;
+- updates and troubleshooting.
+
 ## Tests
 
 ```powershell
