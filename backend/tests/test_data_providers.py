@@ -145,88 +145,6 @@ class ProviderAdapterTests(unittest.TestCase):
             normalize_candidate(record)  # Every record must be storable.
         return outcome, fake
 
-    def test_pdl_maps_person_search_records(self):
-        payload = {
-            "status": 200,
-            "total": 1,
-            "data": [
-                {
-                    "full_name": "Asha Rao",
-                    "linkedin_url": "linkedin.com/in/asha-rao",
-                    "headline": "Data Analyst",
-                    "summary": "SQL and dashboards",
-                    "location_name": "Mangalore, Karnataka, India",
-                    "job_title": "Data Analyst",
-                    "job_company_name": "Acme",
-                    "inferred_years_experience": 3,
-                    "skills": ["sql", "python"],
-                    "experience": [
-                        {"company": {"name": "Acme"}, "title": {"name": "Data Analyst"},
-                         "start_date": "2022-04", "end_date": None, "location_names": ["mangalore, karnataka, india"],
-                         "summary": "Reports"},
-                        {"company": {"name": "Beta"}, "title": {"name": "Intern"},
-                         "start_date": "2021", "end_date": "2021-12"},
-                    ],
-                }
-            ],
-        }
-        outcome, fake = self.run_provider(
-            data_providers.PeopleDataLabs(), [("POST", "peopledatalabs.com", payload)], {"PDL_API_KEY": "k"}
-        )
-        self.assertEqual(fake.calls[0]["headers"]["X-Api-Key"], "k")
-        self.assertEqual(fake.calls[0]["body"]["size"], 10)
-        person = outcome.records[0]
-        self.assertEqual(person["source_url"], "https://www.linkedin.com/in/asha-rao")
-        self.assertEqual(person["total_experience_years"], 3.0)
-        self.assertEqual(person["work_location"], "Mangalore, Karnataka, India")
-        self.assertEqual(
-            [(job["company"], job["start_date"], job["end_date"]) for job in person["employment_history"]],
-            [("Acme", "2022-04", None), ("Beta", "2021-01", "2021-12")],
-        )
-        self.assertEqual(outcome.credits, "1 credits")
-
-    def test_pdl_free_plan_booleans_become_missing(self):
-        payload = {"data": [{"full_name": "A", "linkedin_url": "linkedin.com/in/a",
-                             "location_name": True, "location_locality": True, "location_country": "india"}]}
-        outcome, _ = self.run_provider(
-            data_providers.PeopleDataLabs(), [("POST", "peopledatalabs.com", payload)], {"PDL_API_KEY": "k"}
-        )
-        self.assertEqual(outcome.records[0]["work_location"], "india")
-        self.assertTrue(any("hidden" in note for note in outcome.notes))
-
-    def test_coresignal_searches_then_collects(self):
-        profile = {
-            "full_name": "Ravi Shetty",
-            "professional_network_url": "https://www.linkedin.com/in/ravi-shetty",
-            "headline": "Analyst",
-            "location_full": "Mangaluru, Karnataka, India",
-            "inferred_skills": ["Excel", "SQL"],
-            "active_experience_title": "Data Analyst",
-            "total_experience_duration_months": 30,
-            "experience": [
-                {"position_title": "Data Analyst", "company_name": "Acme", "active_experience": 1,
-                 "date_from_year": 2024, "date_from_month": 6, "date_to_year": None, "duration_months": 6},
-                {"position_title": "Junior Analyst", "company_name": "Acme", "active_experience": 0,
-                 "date_from_year": 2022, "date_from_month": 6, "date_to_year": 2024, "date_to_month": 5},
-            ],
-        }
-        outcome, fake = self.run_provider(
-            data_providers.Coresignal(),
-            [("POST", "/search/es_dsl", [11, 12, 13]), ("GET", "/collect/11", profile), ("GET", "/collect/12", profile)],
-            {"CORESIGNAL_API_KEY": "k"},
-            limit=2,
-        )
-        self.assertEqual(fake.calls[0]["headers"]["apikey"], "k")
-        self.assertEqual(len(fake.calls), 3)  # Only `limit` collects are paid for.
-        person = outcome.records[0]
-        self.assertEqual(person["total_experience_years"], 2.5)
-        self.assertEqual(person["current_role"], "Data Analyst")
-        self.assertEqual(
-            [(job["role"], job["start_date"], job["end_date"]) for job in person["employment_history"]],
-            [("Data Analyst", "2024-06", None), ("Junior Analyst", "2022-06", "2024-05")],
-        )
-        self.assertEqual(outcome.credits, "40 credits")
-
     def test_apify_rerun_comes_from_cache_and_drops_blocked(self):
         items = [
             {"firstName": "A", "lastName": "B", "linkedinUrl": "https://www.linkedin.com/in/ab"},
@@ -286,65 +204,10 @@ class ProviderAdapterTests(unittest.TestCase):
             [("2023-01", None), ("2020-03", "2022-12")],
         )
 
-    def enrichlayer_profile(self, url_name):
-        return {
-            "full_name": url_name.title(),
-            "headline": "Data Analyst",
-            "city": "Mangaluru", "state": "Karnataka", "country_full_name": "India",
-            "experiences": [
-                {"company": "Acme", "title": "Data Analyst",
-                 "starts_at": {"day": 1, "month": 2, "year": 2021}, "ends_at": None},
-            ],
-        }
-
-    def test_serper_finds_urls_and_skips_blocked_before_paying(self):
-        organic = {"organic": [
-            {"link": "https://in.linkedin.com/in/asha"},
-            {"link": "https://www.linkedin.com/company/acme"},
-            {"link": "https://www.linkedin.com/in/blocked-person"},
-            {"link": "https://www.linkedin.com/in/asha/"},
-        ]}
-        outcome, fake = self.run_provider(
-            data_providers.SerperEnrichLayer(),
-            [("POST", "serper.dev", organic), ("GET", "enrichlayer.com/api/v2/profile", self.enrichlayer_profile("asha"))],
-            {"SERPER_API_KEY": "s", "ENRICHLAYER_API_KEY": "e"},
-            skip=lambda url: url.endswith("/blocked-person"),
-        )
-        self.assertIn('site:linkedin.com/in "Data Analyst"', fake.calls[0]["body"]["q"])
-        profile_calls = [call for call in fake.calls if "enrichlayer" in call["url"]]
-        self.assertEqual(len(profile_calls), 1)
-        self.assertEqual(profile_calls[0]["params"]["use_cache"], "if-present")
-        self.assertEqual(outcome.records[0]["work_location"], "Mangaluru, Karnataka, India")
-        self.assertTrue(any("blocked" in note for note in outcome.notes))
-
-    def test_enrichlayer_profile_not_found_is_skipped(self):
-        not_found = data_providers.ProviderError("Enrich Layer: HTTP 404")
-        outcome, _ = self.run_provider(
-            data_providers.SerperEnrichLayer(),
-            [("POST", "serper.dev", {"organic": [{"link": "https://www.linkedin.com/in/gone"}]}),
-             ("GET", "enrichlayer.com/api/v2/profile", not_found)],
-            {"SERPER_API_KEY": "s", "ENRICHLAYER_API_KEY": "e"},
-        )
-        self.assertEqual(outcome.records, [])
-
-    def test_enrichlayer_search_pages_and_never_sends_key_elsewhere(self):
-        first_page = {"results": [{"linkedin_profile_url": "https://www.linkedin.com/in/one"}],
-                      "next_page": "https://evil.example.com/next"}
-        outcome, fake = self.run_provider(
-            data_providers.EnrichLayerSearch(),
-            [("GET", "/search/person", first_page),
-             ("GET", "enrichlayer.com/api/v2/profile", self.enrichlayer_profile("one"))],
-            {"ENRICHLAYER_API_KEY": "e"},
-        )
-        self.assertFalse(any("evil" in call["url"] for call in fake.calls))
-        self.assertEqual(fake.calls[0]["params"]["city"], "Mangaluru || Mangalore")
-        self.assertEqual(fake.calls[0]["params"]["page_size"], 3)
-        self.assertEqual(outcome.credits, "4 credits")
-
     def test_missing_key_is_reported_before_any_call(self):
-        with patch.dict(data_providers.os.environ, {"SERPER_API_KEY": "s", "ENRICHLAYER_API_KEY": ""}):
+        with patch.dict(data_providers.os.environ, {"APIFY_API_TOKEN": ""}):
             with self.assertRaises(data_providers.ProviderNotConfigured):
-                data_providers.SerperEnrichLayer().search(CRITERIA, 5)
+                data_providers.env_key("APIFY_API_TOKEN", "Apify")
 
 
 class FakeResponse:

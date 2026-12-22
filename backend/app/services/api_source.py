@@ -4,7 +4,7 @@ Replaces the Playwright scraper (search.py), whose LinkedIn account was
 flagged. The main source is Apify's harvestapi actors; the LinkedIn Master
 API on RapidAPI is the backup, used when Apify fails or finds nobody.
 
-Apify runs in two phases so that, as AGENT.md requires, nobody already stored
+Apify runs in two phases so that nobody already stored
 or blocked has their profile fetched:
 
 1. ``harvestapi/linkedin-profile-search`` in Short mode reads search pages

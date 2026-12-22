@@ -89,5 +89,3 @@ The results page shows the run live: a percentage, the current stage, counts, an
 python -m unittest discover -s backend/tests -v
 cd frontend; npm run build
 ```
-
-`CLAUDE.md` describes the architecture in detail. `AGENT.md` holds the data-handling rules.
