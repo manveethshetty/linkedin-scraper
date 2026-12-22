@@ -59,9 +59,10 @@ nginx on 127.0.0.1:80
 
 | File | Purpose |
 | --- | --- |
-| `setup.sh` | One-time install: packages, Node 22, database, `.env`, build, services, firewall |
+| `install.sh` | **The one command:** app user, deploy key, clone, then `setup.sh`, API keys and Cloudflare tunnel |
+| `setup.sh` | Server setup from a clone: packages, Node 22, database, `.env`, build, services, firewall |
 | `update.sh` | Pull the latest `main`, rebuild, restart |
-| `common.sh` | Shared settings and steps for the two scripts |
+| `common.sh` | Shared settings and steps for the scripts |
 | `talentscout.service` | systemd unit that runs gunicorn |
 | `nginx-talentscout.conf` | nginx site: built frontend plus `/api` proxy |
 | `backup.sh`, `talentscout-backup.cron` | Nightly `pg_dump`, kept 14 days |
@@ -73,7 +74,7 @@ nginx on 127.0.0.1:80
 - SSH access as a user that can run `sudo`.
 - Outbound internet access, for apt, npm, pip, GitHub and the APIs.
 
-**Accounts and keys** (you paste these into `.env` yourself in step 3.5)
+**Accounts and keys** (the installer asks for them; you type them on the server yourself)
 
 | Key | Where to get it | Needed |
 | --- | --- | --- |
@@ -87,86 +88,60 @@ nginx on 127.0.0.1:80
 
 ## 3. Install the app
 
-Run everything below on the VPS. Lines starting with `sudo` need your password once per session.
+One script, `deploy/install.sh`, takes a fresh VPS all the way to a running app. It stops only for what only you can do:
+- adding the deploy key on GitHub;
+- typing the API keys;
+- pasting the Cloudflare tunnel token from DevOps (optional; you can skip it and run the script again later).
 
-### 3.1 Update the server
+### 3.1 Put the installer on the VPS
 
-```bash
-sudo apt update && sudo apt -y upgrade
-sudo reboot        # only if the upgrade asks for it
+The repository is private, so the server can't download the script by itself yet. Copy it from your laptop, from the project folder (PowerShell):
+
+```powershell
+scp deploy\install.sh <your-user>@<vps-address>:~/
 ```
 
-### 3.2 Create the app user and a deploy key
+Or, on the VPS, run `nano ~/install.sh`, paste the file's contents, save with **Ctrl+O**, **Enter**, then exit with **Ctrl+X**.
 
-The app runs as its own system user, `talentscout`, which has no password and cannot log in. The repository is private, so that user gets an SSH key that GitHub accepts as a read-only **deploy key**.
-
-```bash
-sudo adduser --system --group --home /opt/talentscout talentscout
-sudo -u talentscout mkdir -m 700 -p /opt/talentscout/.ssh
-sudo -u talentscout ssh-keygen -t ed25519 -N "" -C "talentscout-vps" -f /opt/talentscout/.ssh/id_ed25519
-sudo cat /opt/talentscout/.ssh/id_ed25519.pub
-```
-
-Copy the line that starts with `ssh-ed25519`, then on GitHub:
-1. Open the repository, then **Settings → Deploy keys → Add deploy key**.
-2. Title: `TalentScout VPS`. Paste the key.
-3. Leave **Allow write access** off, then click **Add key**.
-
-### 3.3 Clone the repository
+### 3.2 Run it
 
 ```bash
-sudo -u talentscout git clone git@github.com:manveethshetty/linkedin-scraper.git /opt/talentscout/app
+sudo bash ~/install.sh
 ```
 
-The first time, SSH shows GitHub's key fingerprint and asks `Are you sure you want to continue connecting?`. Type `yes` only if the fingerprint matches one on [GitHub's SSH key fingerprints](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints) page.
-
-### 3.4 Run the installer
-
-```bash
-cd /opt/talentscout/app
-sudo bash deploy/setup.sh
-```
-
-It takes 3–10 minutes and prints a `==>` line for each stage:
+It takes 5–15 minutes and prints a `==>` line for each stage:
 
 | Stage | What happens |
 | --- | --- |
+| Tools | Installs `git`, `curl` and `python3`, needed to fetch the code |
+| App user and deploy key | Creates the system user `talentscout` (no password, no login) and an SSH key for it |
+| Connecting to GitHub | Trusts GitHub's host keys, read from `api.github.com`. If GitHub doesn't accept the key yet, **it prints the key and waits**. Add it at the repository's **Settings → Deploy keys → Add deploy key** with **Allow write access** off, then press Enter |
+| Cloning | Clones the repository to `/opt/talentscout/app`, then continues with the repository's own copy of the installer |
 | Swap | Adds a 2 GB swap file, only if the server has under 1.5 GB RAM |
-| System packages | `python3-venv`, `postgresql`, `nginx`, `ufw`, `git`, `curl`, `openssl` |
+| System packages | `python3-venv`, `postgresql`, `nginx`, `ufw`, `openssl` |
 | Node.js 22 | From NodeSource's apt repository (the frontend needs Node 20 or newer; Ubuntu ships 18) |
 | PostgreSQL database | Creates the `talentscout` role with a random password and the `talentscout` database. See [section 4](#4-the-database-on-the-vps) |
 | Writing .env | Copies `.env.example` to `.env` (mode 600) and fills in `DATABASE_URL` and `INTERNAL_API_TOKEN`. Values are never printed |
 | Python packages | Creates `/opt/talentscout/venv` and installs `requirements.txt` (including gunicorn) |
 | Frontend build | `npm ci` and `npm run build`, which produces `frontend/dist` |
-| Service and web server | Installs the systemd unit, nginx site and backup cron, checks nginx with `nginx -t`, then starts everything |
+| Service and web server | Installs the systemd unit, nginx site and backup cron, checks nginx with `nginx -t`, then starts PostgreSQL, the app and nginx |
 | Firewall | Allows the port(s) SSH really uses and turns on `ufw`. Nothing else is reachable from outside |
-| Health check | Waits for `http://127.0.0.1/api/scraper/status` to answer |
+| Health check | Waits for the app to answer on `http://127.0.0.1/api/scraper/status` |
+| API keys | **Asks** for the Gemini key, the Apify token and (optional) the RapidAPI key. Typing is hidden, and each key is written only to `.env`. Then it restarts the app |
+| Cloudflare tunnel | **Asks** for the tunnel token from DevOps (Enter skips). With a token, it installs `cloudflared` from Cloudflare's apt repository and starts it as a service |
+| Status | Shows whether `postgresql`, `talentscout`, `nginx` and `cloudflared` are active, and how many roles are in the Role Master |
 
-The script is safe to run again. It keeps an existing `.env`, database and swap file.
+**Running it again is safe and useful.** Finished steps are skipped, and the code is updated. The script only asks for keys that are still empty and only connects the tunnel if it isn't running yet. Run it again, for example, once DevOps sends the tunnel token.
 
 If the VPS provider already runs its own firewall, or SSH is reached some unusual way, skip the firewall step:
 
 ```bash
-sudo SKIP_FIREWALL=1 bash deploy/setup.sh
+sudo SKIP_FIREWALL=1 bash ~/install.sh
 ```
 
-### 3.5 Add the API keys
+To change a key later, edit `/opt/talentscout/app/.env` (`sudo nano …`), then run `sudo systemctl restart talentscout`.
 
-```bash
-sudo nano /opt/talentscout/app/.env
-```
-
-1. Fill in `GEMINI_API_KEY=`, `APIFY_API_TOKEN=` and, if you use the backup source, `RAPIDAPI_KEY=`. Paste each value directly after the `=`, with no quotes or spaces.
-2. Save with **Ctrl+O**, **Enter**, then exit with **Ctrl+X**.
-3. Restart the app so it reads the file:
-
-```bash
-sudo systemctl restart talentscout
-```
-
-Every other setting has a working default. See [section 5](#5-configuration-reference-env).
-
-### 3.6 Check the installation
+### 3.3 Check the installation
 
 Run each check and compare it with the expected result:
 
@@ -200,7 +175,88 @@ cd /opt/talentscout/app && sudo -u talentscout /opt/talentscout/venv/bin/python 
 ```
 Expected: `OK`. The tests use an in-memory SQLite database and call no paid API.
 
-Then hand section 6 to DevOps.
+Then hand section 6 to DevOps, unless the tunnel is already connected.
+
+### 3.4 Step by step instead
+
+These are the same steps the installer runs, for when you'd rather do them by hand. Run everything on the VPS.
+
+#### Step 1: Update the server
+
+```bash
+sudo apt update && sudo apt -y upgrade
+sudo reboot        # only if the upgrade asks for it
+```
+
+#### Step 2: Create the app user and a deploy key
+
+The app runs as its own system user, `talentscout`, which has no password and cannot log in. The repository is private, so that user gets an SSH key that GitHub accepts as a read-only **deploy key**.
+
+```bash
+sudo adduser --system --group --home /opt/talentscout talentscout
+sudo -u talentscout mkdir -m 700 -p /opt/talentscout/.ssh
+sudo -u talentscout ssh-keygen -t ed25519 -N "" -C "talentscout-vps" -f /opt/talentscout/.ssh/id_ed25519
+sudo cat /opt/talentscout/.ssh/id_ed25519.pub
+```
+
+Copy the line that starts with `ssh-ed25519`, then on GitHub:
+1. Open the repository, then **Settings → Deploy keys → Add deploy key**.
+2. Title: `TalentScout VPS`. Paste the key.
+3. Leave **Allow write access** off, then click **Add key**.
+
+#### Step 3: Clone the repository
+
+```bash
+sudo -u talentscout git clone git@github.com:manveethshetty/linkedin-scraper.git /opt/talentscout/app
+```
+
+The first time, SSH shows GitHub's key fingerprint and asks `Are you sure you want to continue connecting?`. Type `yes` only if the fingerprint matches one on [GitHub's SSH key fingerprints](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints) page.
+
+#### Step 4: Run the server setup
+
+```bash
+cd /opt/talentscout/app
+sudo bash deploy/setup.sh
+```
+
+It takes 3–10 minutes and prints a `==>` line for each stage:
+
+| Stage | What happens |
+| --- | --- |
+| Swap | Adds a 2 GB swap file, only if the server has under 1.5 GB RAM |
+| System packages | `python3-venv`, `postgresql`, `nginx`, `ufw`, `git`, `curl`, `openssl` |
+| Node.js 22 | From NodeSource's apt repository (the frontend needs Node 20 or newer; Ubuntu ships 18) |
+| PostgreSQL database | Creates the `talentscout` role with a random password and the `talentscout` database. See [section 4](#4-the-database-on-the-vps) |
+| Writing .env | Copies `.env.example` to `.env` (mode 600) and fills in `DATABASE_URL` and `INTERNAL_API_TOKEN`. Values are never printed |
+| Python packages | Creates `/opt/talentscout/venv` and installs `requirements.txt` (including gunicorn) |
+| Frontend build | `npm ci` and `npm run build`, which produces `frontend/dist` |
+| Service and web server | Installs the systemd unit, nginx site and backup cron, checks nginx with `nginx -t`, then starts everything |
+| Firewall | Allows the port(s) SSH really uses and turns on `ufw`. Nothing else is reachable from outside |
+| Health check | Waits for `http://127.0.0.1/api/scraper/status` to answer |
+
+The script is safe to run again. It keeps an existing `.env`, database and swap file.
+
+If the VPS provider already runs its own firewall, or SSH is reached some unusual way, skip the firewall step:
+
+```bash
+sudo SKIP_FIREWALL=1 bash deploy/setup.sh
+```
+
+#### Step 5: Add the API keys
+
+```bash
+sudo nano /opt/talentscout/app/.env
+```
+
+1. Fill in `GEMINI_API_KEY=`, `APIFY_API_TOKEN=` and, if you use the backup source, `RAPIDAPI_KEY=`. Paste each value directly after the `=`, with no quotes or spaces.
+2. Save with **Ctrl+O**, **Enter**, then exit with **Ctrl+X**.
+3. Restart the app so it reads the file:
+
+```bash
+sudo systemctl restart talentscout
+```
+
+Every other setting has a working default. See [section 5](#5-configuration-reference-env).
 
 ## 4. The database on the VPS
 
@@ -424,7 +480,7 @@ The app is ready on `http://127.0.0.1:80` of the VPS and isn't reachable from ou
 
 1. **Tunnel.**
    - In the Cloudflare dashboard, go to **Zero Trust → Networks → Tunnels → Create a tunnel** and choose type *Cloudflared*.
-   - Install `cloudflared` on the VPS using the Debian/Ubuntu command Cloudflare shows. It installs a service that connects outward to Cloudflare.
+   - Cloudflare then shows an install command ending in a long **token**. Either send that token to whoever runs `install.sh`, which asks for it and installs `cloudflared` as a service, or run Cloudflare's Debian/Ubuntu command on the VPS yourself. Either way, the service connects outward to Cloudflare.
 2. **Public hostname.**
    - Add one to the tunnel, for example `talentscout.<company-domain>`.
    - Service: `HTTP`, URL `127.0.0.1:80`. Use `127.0.0.1` rather than `localhost`, because nginx doesn't listen on IPv6.
@@ -478,7 +534,7 @@ If the update includes a new migration file, follow 4.6 instead.
 
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
-| `git clone` says `Permission denied (publickey)` | Deploy key not added, or added to the wrong repository | Repeat 3.2. Test with `sudo -u talentscout ssh -T git@github.com` |
+| `git clone` says `Permission denied (publickey)` | Deploy key not added, or added to the wrong repository | Run `install.sh` again: it prints the key to add. Test with `sudo -u talentscout ssh -T git@github.com` |
 | `setup.sh` stops at the frontend build with `Killed` | Out of memory | Add swap (`sudo fallocate -l 2G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile`) and run it again |
 | Health check fails, logs say `Set DATABASE_URL` | `.env` is missing the line | Check `.env` (section 4.2, step 5) |
 | Logs say `password authentication failed` | Password in `.env` differs from the database's | Reset it with section 4.4 |

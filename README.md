@@ -89,7 +89,7 @@ This is the local setup on Windows. For a server, see [deploy/README.md](deploy/
 ## Deploying to a server
 
 TalentScout runs on a single Ubuntu VPS: nginx serves the built app, gunicorn runs the API, PostgreSQL lives on the same server, and Cloudflare Zero Trust controls who can open it. [deploy/README.md](deploy/README.md) is the complete guide. It covers:
-- the one-command installer;
+- the one-command installer (`sudo bash install.sh` on a fresh VPS);
 - setting up the database by hand, backups and restore;
 - every `.env` setting;
 - the Cloudflare steps for DevOps;

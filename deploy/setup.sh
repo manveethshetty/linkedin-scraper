@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# One-time install of TalentScout on Ubuntu 22.04 or 24.04.
+# Server install of TalentScout on Ubuntu 22.04 or 24.04, from a clone at
+# /opt/talentscout/app. install.sh runs it for you; on its own:
 #   cd /opt/talentscout/app && sudo bash deploy/setup.sh
 # Safe to run again: it keeps an existing .env, database and swap file.
 # Set SKIP_FIREWALL=1 to leave the firewall alone.
@@ -22,7 +23,8 @@ main() {
     wait_until_healthy
 
     step "Done"
-    if grep -qE '^(GEMINI_API_KEY|APIFY_API_TOKEN)=$' "$APP_DIR/.env"; then
+    # install.sh asks for the keys itself right after this.
+    if [[ ${TALENTSCOUT_INSTALLER:-0} != 1 ]] && grep -qE '^(GEMINI_API_KEY|APIFY_API_TOKEN)=$' "$APP_DIR/.env"; then
         echo "Next: add your API keys with 'sudo nano $APP_DIR/.env',"
         echo "then run 'sudo systemctl restart talentscout'."
     fi
